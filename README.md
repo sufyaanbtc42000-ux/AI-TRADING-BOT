@@ -45,6 +45,8 @@ several weeks, and only ever fund it with money you can afford to lose.
   After a reboot (such as a Windows update) it waits until you sign in.
 - The bot stops Windows from sleeping when idle. A laptop lid, a power cut or
   choosing Sleep yourself still stops it.
+- Leave "Set time automatically" on in Windows. If the PC clock is wrong, the
+  bot goes by the exchange's clock and tells you on Telegram.
 - Trade records are kept in `data/`, so a restart carries on where it left off.
   Back that folder up if the records matter to you.
 
@@ -95,7 +97,8 @@ internet provider changes that address. It tells you on Telegram when that happe
 Live stop-losses rest on the exchange, so they still work if your PC or internet
 goes down. The bot only sells coins that it bought itself. Do not cancel its
 stop orders or sell its coins by hand: its records would no longer match your
-account.
+account. If you did sell a coin yourself, cancel its stop order on the exchange
+and run `resolve BTC/USD --sold-at PRICE`.
 
 If the connection drops while an order is being sent, the bot cannot know whether
 it went through. It freezes that pair and tells you on Telegram instead of risking

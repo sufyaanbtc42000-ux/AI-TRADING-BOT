@@ -34,14 +34,16 @@ class Engine:
         self.prices: dict[str, float] = {}
         self.outage_since: float | None = None
         self.no_buys = "the risk limits have not been checked yet"
+        self.no_buys_since: float | None = None
         self.clock_checked = False
 
     # Loop ---------------------------------------------------------------
 
     def run(self) -> None:
         self._fetch_prices(list(self.store.positions()))
-        self.telegram.send(
-            f"Bot started on {self.cfg.exchange}, {self.cfg.timeframe} candles\n{self.summary()}"
+        self.telegram.send_once(
+            "started",
+            f"Bot started on {self.cfg.exchange}, {self.cfg.timeframe} candles\n{self.summary()}",
         )
         while True:
             started = time.monotonic()
@@ -74,12 +76,11 @@ class Engine:
 
         # Stops first: one that filled while the PC was off changes what the bot is worth.
         each(self._check_stop)
-        try:
-            self.no_buys = self._update_limits()
-            self.telegram.forget("error:Risk limits")
-        except Exception as e:  # positions must still be looked after
-            self.no_buys = "the risk limits could not be checked"
-            self._problem("Risk limits", e)
+        self.no_buys = self._limits(errors)
+        if not self.no_buys:
+            self.no_buys_since = None
+        elif self.no_buys_since is None:
+            self.no_buys_since = time.monotonic()
         each(self._decide)
 
         for symbol in symbols:
@@ -105,7 +106,12 @@ class Engine:
         price = self.prices[symbol]
         pos = self.store.positions().get(symbol)
         last_closed = self.last_closed(self.cfg)
-        if self.store.get(f"candle:{symbol}") == str(last_closed):
+        key = f"candle:{symbol}"
+        handled = self.store.get(key)
+        if handled == "skip":  # "resolve" settled this pair by hand, so its signal is used up
+            self.store.set(**{key: last_closed})
+            return
+        if handled == str(last_closed):
             return
         if not pos and symbol not in self.cfg.symbols:
             return
@@ -134,9 +140,19 @@ class Engine:
         if pos and signal.exit:
             self._sell(pos, price, "trend ended")
         elif not pos and signal.enter:
-            self._buy(symbol, price, signal.atr)
+            if self._limits_briefly_unknown():
+                return  # usually over within a minute: look at this signal again then
+            # Saved before the order goes out. Whatever becomes of it, even after a
+            # power cut or a "resolve", this signal must not buy a second time.
+            self.store.set(**{key: last_closed})
+            try:
+                self._buy(symbol, price, signal.atr)
+            except Exception:
+                if symbol not in self.store.pending() and symbol not in self.store.positions():
+                    self.store.set(**{key: handled})  # nothing was sent: try again next time
+                raise
         # Saved last: if a step above fails on the network, the next tick retries it.
-        self.store.set(**{f"candle:{symbol}": last_closed})
+        self.store.set(**{key: last_closed})
 
     # Orders -------------------------------------------------------------
 
@@ -238,6 +254,24 @@ class Engine:
         if self.store.get("loss_day") != day and self.equity() <= floor:
             self.store.set(loss_day=day)
         return bool(day) and self.store.get("loss_day") == day
+
+    def _limits_briefly_unknown(self) -> bool:
+        since = self.no_buys_since
+        return since is not None and time.monotonic() - since < OUTAGE_SECONDS
+
+    def _limits(self, errors: dict[str, Exception]) -> str:
+        """Apply the risk limits. Returns why new buys must wait, if they could not be applied."""
+        for symbol in self.store.positions():
+            # Its stop-loss may have sold it already, so what the bot is worth is not known.
+            if symbol in errors and not isinstance(errors[symbol], Unknown):
+                return f"the bot holds {symbol} and cannot check it right now"
+        try:
+            reason = self._update_limits()
+            self.telegram.forget("error:Risk limits")
+            return reason
+        except Exception as e:  # positions must still be looked after
+            self._problem("Risk limits", e)
+            return "the risk limits could not be checked"
 
     def _update_limits(self) -> str:
         """Roll the day over and apply the drawdown halt. Returns why it could not, if so."""
@@ -353,11 +387,12 @@ class Engine:
         self.clock_checked = True
         Engine.clock_ms = error if abs(error) > CLOCK_TOLERANCE_MS else 0
         if Engine.clock_ms:
+            seconds = abs(error) / 1000
+            size = f"{seconds:.0f} seconds" if seconds < 120 else f"{seconds / 60:.0f} minutes"
             self.telegram.send_once(
                 "clock",
-                f"This PC's clock is {abs(error) / 60_000:.0f} minutes "
-                f"{'slow' if error > 0 else 'fast'}. The bot goes by the exchange's clock "
-                "for now. Turn on automatic time in the Windows settings.",
+                f"This PC's clock is {size} {'slow' if error > 0 else 'fast'}. The bot goes "
+                "by the exchange's clock for now. Turn on automatic time in the Windows settings.",
             )
         else:
             self.telegram.forget("clock")

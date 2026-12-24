@@ -112,21 +112,34 @@ def cmd_run(cfg: config.Config, _args) -> None:
     telegram = Telegram.from_env(f"[{cfg.mode.upper()}] ")
     if not telegram.configured:
         log.warning("Telegram is not set up in .env: alerts only go to this window and the log")
+    crashes = 0
     try:
         while True:
+            engine, began = None, time.monotonic()
             try:
-                start(cfg, telegram).run()
+                engine = start(cfg, telegram)
+                engine.run()
             except config.ConfigError:
                 raise
             except Exception as e:  # start again here, and say so, rather than die quietly
                 log.exception("Unexpected error, starting again in 60 seconds")
-                telegram.send_once(
-                    "crash",
-                    f"Bot hit an unexpected error and is starting again: "
-                    f"{type(e).__name__}: {str(e)[:300]}",
-                )
+                crashes = crashes + 1 if time.monotonic() - began < 3600 else 1
+                detail = f"{type(e).__name__}: {str(e)[:300]}"
+                if crashes == 1:
+                    telegram.send_once(
+                        "crash", f"Bot hit an unexpected error and is starting again: {detail}"
+                    )
+                else:
+                    telegram.send_once(
+                        "crashing",
+                        f"Bot keeps stopping on an unexpected error ({crashes} times in a row) "
+                        f"and may not be trading: {detail}",
+                    )
                 telegram.flush()
                 time.sleep(60)
+            finally:
+                if engine:
+                    engine.store.close()
     except KeyboardInterrupt:
         telegram.send("Bot stopped by you")
         telegram.flush()
@@ -263,10 +276,10 @@ def cmd_status(cfg: config.Config, _args) -> None:
 def cmd_pause(cfg: config.Config, _args) -> None:
     store = open_store(cfg)
     if store.get("halted"):
-        print(f"New buys are already off: {store.get('halted')}")
+        print(f"New buys are already off in {cfg.mode} mode: {store.get('halted')}")
     else:
         store.set(halted="paused by you")
-        print("New buys are off. Open positions are still managed.")
+        print(f"New buys are off in {cfg.mode} mode. Open positions are still managed.")
 
 
 def cmd_resume(cfg: config.Config, _args) -> None:
@@ -276,43 +289,52 @@ def cmd_resume(cfg: config.Config, _args) -> None:
         store.set(halted="", peak="0.0")
     else:
         store.set(halted="")
-    print("New buys are on again.")
+    print(f"New buys are on again in {cfg.mode} mode.")
 
 
 def cmd_resolve(cfg: config.Config, args) -> None:
     store = open_store(cfg)
-    note = store.pending().get(args.symbol)
-    if not note:
-        print(f"{args.symbol} is not frozen.")
+    known = [*store.pending(), *store.positions()]
+    # The alert may have been read on a phone and typed by hand: "btc/usd" is fine.
+    symbol = next((s for s in known if s.upper() == args.symbol.upper()), args.symbol)
+    note = store.pending().get(symbol)
+    pos = store.positions().get(symbol)
+    if note:
+        print(f"Frozen because: {note}")
+    elif not (pos and args.sold_at):
+        print(f"{symbol} is not frozen.")
         return
-    print(f"Frozen because: {note}")
-    pos = store.positions().get(args.symbol)
     if args.sold_at or (args.not_held and not pos):
         # The frozen order may have acted on the current signal: do not act on it twice.
-        store.set(**{f"candle:{args.symbol}": Engine.last_closed(cfg)})
+        store.set(**{f"candle:{symbol}": "skip"})
     if pos and args.sold_at:
         gross = pos.qty * args.sold_at
         pnl = store.close_position(
             pos, Fill(pos.qty, gross, gross * cfg.costs.fee), "resolved by hand"
         )
         print(f"Recorded as sold: {pnl:+.2f} {cfg.quote}")
+        if not note:
+            print(f"If a {symbol} stop order is still open on the exchange, cancel it there.")
     elif pos and args.still_held:
-        store.set_stop(args.symbol, None)
+        store.set_stop(symbol, None)
         print("Kept. The bot will place a new stop-loss within a minute.")
     elif pos:
         print(
-            f"The ledger holds {pos.qty:.8g} {args.symbol}. Cancel any open {args.symbol} sell or\n"
+            f"The ledger holds {pos.qty:.8g} {symbol}. Cancel any open {symbol} sell or\n"
             "stop order on the exchange, then run this again with one of:\n"
             "  --sold-at PRICE   the coins were sold\n"
-            "  --still-held      the coins are still in your account"
+            "  --still-held      the coins are still in your account\n"
+            "If only part of them was sold, sell the rest first, then use --sold-at with\n"
+            "the average price."
         )
     elif args.not_held:
-        store.clear_pending(args.symbol)
+        store.clear_pending(symbol)
         print("Unfrozen.")
     else:
         print(
-            "The ledger holds none. If the buy did go through, sell those coins on the exchange\n"
-            "yourself. Then run this again with --not-held"
+            f"The ledger holds none. Cancel the {symbol} buy order on the exchange if it is\n"
+            "still open. If it did go through, sell those coins there yourself. Then run\n"
+            "this again with --not-held"
         )
 
 

@@ -58,6 +58,9 @@ class Store:
                     "INSERT OR IGNORE INTO meta VALUES (?, ?)", (key, repr(float(capital)))
                 )
 
+    def close(self) -> None:
+        self.db.close()
+
     # meta
     def get(self, key: str, default: str = "") -> str:
         row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -136,7 +139,9 @@ class Store:
         proceeds = fill.gross - fill.fee
         pnl = proceeds - pos.cost
         with self.db:
-            self.db.execute("DELETE FROM positions WHERE symbol = ?", (pos.symbol,))
+            gone = self.db.execute("DELETE FROM positions WHERE symbol = ?", (pos.symbol,))
+            if not gone.rowcount:  # closed meanwhile, by "resolve" in another window
+                raise LookupError(f"{pos.symbol} is no longer in the ledger")
             self.db.execute(
                 "INSERT INTO trades (symbol, qty, entry, exit, pnl, reason, opened, closed)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

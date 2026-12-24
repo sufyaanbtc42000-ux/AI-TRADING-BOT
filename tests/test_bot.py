@@ -336,7 +336,7 @@ def test_pause_does_not_hide_a_drawdown_halt(rig, monkeypatch, capsys):
     rig.store.set(halted=engine_module.DRAWDOWN)
     cli.cmd_pause(rig.cfg, None)
     assert rig.store.get("halted") == engine_module.DRAWDOWN
-    assert "already off" in capsys.readouterr().out
+    assert f"already off in {rig.cfg.mode} mode" in capsys.readouterr().out
 
 
 def test_resume_typed_during_a_loop_is_not_undone(rig):
@@ -553,6 +553,68 @@ def test_resolve_after_a_lost_buy_does_not_buy_again_on_the_same_signal(live, mo
     assert not live.store.pending() and len(live.client.sent) == sent
     live.tick(enter=True)  # the next candle may trade again
     assert live.pos
+
+
+def resolve(rig, monkeypatch, symbol, **answer):
+    monkeypatch.setattr(cli, "open_store", lambda _cfg: rig.store)
+    args = {"symbol": symbol, "sold_at": None, "still_held": False, "not_held": False, **answer}
+    cli.cmd_resolve(rig.cfg, type("Args", (), args))
+
+
+def test_a_forced_sale_after_resolve_is_not_followed_by_a_second_buy(live, monkeypatch):
+    """The answer to the stop-loss order was lost, and the price fell below the stop meanwhile."""
+    monkeypatch.setattr(engine_module.time, "sleep", lambda _s: None)
+    live.client.fail_create = lambda _side, params: ccxt.RequestTimeout("lost") if params else None
+    live.tick(enter=True)
+    assert live.pos and SYM in live.store.pending()
+    resolve(live, monkeypatch, SYM, still_held=True)
+    refuse = lambda _side, params: ccxt.InvalidOrder("would trigger immediately") if params else None
+    live.client.fail_create = refuse
+    live.engine.tick()  # same candle: the stop is refused, so the bot sells
+    assert live.pos is None and live.store.trade_stats()[0] == 1
+    assert [side for side, _qty, params in live.client.sent if not params] == ["buy", "sell"]
+
+
+def test_a_power_cut_while_buying_does_not_lead_to_a_second_buy(live):
+    class PowerCut(BaseException):
+        pass
+
+    def cut(side, _params):
+        raise PowerCut
+
+    live.client.fail_create = cut
+    with pytest.raises(PowerCut):
+        live.tick(enter=True)
+    live.client.fail_create = None
+    restarted = Engine(live.cfg, live.store, live.market, live.engine.broker, live.telegram)
+    restarted.tick()
+    assert SYM in live.store.pending() and any("ACTION NEEDED" in m for m in live.messages)
+    live.store.clear_pending(SYM)  # even if the freeze were lifted without "resolve"
+    restarted.tick()
+    assert live.pos is None and len(live.client.sent) == 1
+
+
+def test_resolve_accepts_the_pair_in_small_letters(live, monkeypatch, capsys):
+    live.client.fail_create = lambda side, _p: ccxt.RequestTimeout("lost") if side == "buy" else None
+    live.tick(enter=True)
+    resolve(live, monkeypatch, SYM.lower(), not_held=True)
+    assert "Unfrozen." in capsys.readouterr().out and not live.store.pending()
+
+
+def test_resolve_can_record_a_sale_of_a_pair_that_is_not_frozen(live, monkeypatch, capsys):
+    """The way out when a pair the bot holds is gone from the exchange."""
+    live.tick(enter=True)
+    resolve(live, monkeypatch, SYM)
+    assert f"{SYM} is not frozen." in capsys.readouterr().out and live.pos
+    resolve(live, monkeypatch, SYM, still_held=True)
+    assert live.pos.stop_id  # nothing changed: only a sale can be recorded
+    resolve(live, monkeypatch, SYM, sold_at=110.0)
+    out = capsys.readouterr().out
+    assert "Recorded as sold" in out and "stop order is still open" in out
+    assert live.pos is None and live.store.trade_stats()[0] == 1
+    sent = len(live.client.sent)
+    live.engine.tick()  # and the signal that bought it is not used again
+    assert live.pos is None and len(live.client.sent) == sent
 
 
 def test_cancelled_stop_is_replaced(live):
@@ -893,9 +955,11 @@ def test_impossible_fee_is_replaced_by_an_estimate(live):
 
 
 def test_an_unexpected_error_is_reported_once_and_the_bot_starts_again(cfg, monkeypatch):
-    starts, sent = [], []
+    starts, sent, closed = [], [], []
 
     class Flaky:
+        store = type("Ledger", (), {"close": lambda _self: closed.append(1)})()
+
         def run(self):
             starts.append(1)
             if len(starts) < 4:
@@ -908,9 +972,12 @@ def test_an_unexpected_error_is_reported_once_and_the_bot_starts_again(cfg, monk
     monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
     monkeypatch.setattr(Telegram, "send", lambda _self, text: sent.append(text))
     cli.cmd_run(cfg, None)
-    assert len(starts) == 4
+    assert len(starts) == 4 and len(closed) == 4
     assert [m.split(":")[0] for m in sent] == [
-        "Bot hit an unexpected error and is starting again", "Bot stopped by you"]
+        "Bot hit an unexpected error and is starting again",
+        "Bot keeps stopping on an unexpected error (2 times in a row) and may not be trading",
+        "Bot stopped by you",
+    ]
     cli.single_instance().close()  # the lock was given back
 
 
@@ -934,6 +1001,16 @@ def test_the_bot_starts_even_if_the_log_file_cannot_be_written(tmp_path, monkeyp
     cli.setup_logging()
     assert len(seen["handlers"]) == 1
     assert "Cannot write logs/bot.log" in capsys.readouterr().out
+
+
+def test_a_position_cannot_be_closed_twice(cfg):
+    store = Store(":memory:", cfg.capital)
+    pos = store.open_position(SYM, Fill(2.0, 200.0, 0.8), 95.0)
+    store.close_position(pos, Fill(2.0, 220.0, 0.9), "trend ended")
+    cash = store.number("cash")
+    with pytest.raises(LookupError):
+        store.close_position(pos, Fill(2.0, 220.0, 0.9), "resolved by hand")
+    assert store.number("cash") == cash and store.trade_stats()[0] == 1
 
 
 def test_ledger_survives_restart(tmp_path):
@@ -1132,7 +1209,7 @@ def test_backtest_charges_costs_and_adds_up(cfg):
     assert real.final == pytest.approx(cfg.capital + sum(real.trades))
 
 
-def test_no_buys_while_a_coin_the_bot_holds_has_no_price(rig):
+def test_no_buys_while_a_coin_the_bot_holds_has_no_price(rig, monkeypatch):
     rig.store.open_position("OLD/USD", Fill(1.0, 100.0, 0.4), 90.0)  # its pair was delisted
 
     def ticker(symbol):
@@ -1140,10 +1217,56 @@ def test_no_buys_while_a_coin_the_bot_holds_has_no_price(rig):
             raise ccxt.BadSymbol("gone")
         return {"last": 100.0}
 
+    clock = [0.0]
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock[0])
     rig.client.fetch_ticker = ticker
     rig.tick(enter=True)
+    assert rig.pos is None and not any("Skipped" in m for m in rig.messages)  # waits at first
+    assert not rig.store.get("day")  # and the limits are left alone meanwhile
+    clock[0] += 301
+    rig.engine.tick()
     assert rig.pos is None
-    assert f"Skipped a {SYM} buy signal: the bot holds OLD/USD and cannot get its price" in rig.messages
+    assert (
+        f"Skipped a {SYM} buy signal: the bot holds OLD/USD and cannot check it right now"
+        in rig.messages
+    )
+    rig.messages.clear()
+    rig.engine.tick()
+    assert not any("Skipped" in m for m in rig.messages)  # said once per signal
+
+
+def test_a_buy_waits_a_moment_if_the_limits_cannot_be_checked(rig):
+    rig.store.open_position("OLD/USD", Fill(1.0, 100.0, 0.4), 90.0)
+    failing = [True]
+
+    def ticker(symbol):
+        if symbol == "OLD/USD" and failing[0]:
+            raise ccxt.RequestTimeout("slow")
+        return {"last": 100.0}
+
+    rig.client.fetch_ticker = ticker
+    rig.engine.broker = PaperBroker(rig.cfg)  # OLD/USD needs no real stop order here
+    rig.tick(enter=True)
+    assert rig.pos is None and not any("Skipped" in m for m in rig.messages)
+    failing[0] = False
+    rig.engine.tick()  # same candle, one minute later
+    assert rig.pos
+
+
+def test_a_failed_stop_check_after_time_offline_causes_no_false_halt(live):
+    """The stop sold at 95 while the PC was off. The price went on to 10."""
+    live.tick(enter=True)
+    live.messages.clear()
+    live.client.fill(live.pos.stop_id, 95.0)
+    working = live.client.fetch_order
+    live.client.fetch_order = lambda *_a: (_ for _ in ()).throw(ccxt.RequestTimeout("slow"))
+    live.tick(price=10.0)
+    assert not live.store.get("halted") and not live.store.get("loss_day")
+    assert not any("HALTED" in m or "Summary" in m for m in live.messages)
+    live.client.fetch_order = working
+    live.engine.tick()
+    assert live.pos is None and not live.store.get("halted")
+    assert live.engine.equity() == pytest.approx(1000 - 2 * 5 - 200 * 0.004 - 190 * 0.004)
 
 
 def test_backtest_stops_buying_at_the_drawdown_limit_and_says_so(cfg):
