@@ -1,0 +1,540 @@
+"""The MetaTrader 5 mode, against a stand-in for the MetaTrader program."""
+
+import dataclasses
+
+import pytest
+
+from bot import __main__ as cli
+from bot import config, mt5 as mt5_module, styles
+from bot.mt5 import DRAWDOWN, MAGIC, Mt5Bot, magic
+from bot.store import Store
+from bot.styles import MODERATE, NITRO, SNIPER, Setup, leave, setup
+from bot.telegram import Telegram
+from bot.terminal import Account, Answer, Mt5Error, Position, Symbol
+
+GOLD, CHAT = "XAUUSD.s", "42"
+
+
+def flat(n=700, price=100.0, step=900):
+    return [[i * step, price, price + 1, price - 1, price] for i in range(n)]
+
+
+class FakeTerminal:
+    def __init__(self):
+        self.equity, self.real, self.hedging, self.allowed = 10_000.0, False, True, True
+        self.names = [GOLD, "BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "EURUSD"]
+        self.moves = {"BTCUSD": 0.01, "ETHUSD": -0.08, "SOLUSD": 0.05, "XRPUSD": 0.03}
+        self.price = {name: (100.0, 100.1) for name in self.names}
+        self.open_positions, self.sent, self.answers, self.outcomes = [], [], [], {}
+        self.down, self.login, self.connected = False, 7, True
+        self.per_lot = 100.0  # one lot loses this per 1.0 of price
+        self.volume_min = 0.01
+
+    def account(self):
+        if self.down:
+            raise Mt5Error("Cannot reach MetaTrader 5")
+        return Account(self.login, "Broker-Demo", "USD", self.equity, self.equity, self.real,
+                       self.hedging, self.allowed, self.connected)
+
+    def symbols(self):
+        return [Symbol(n, True, self.volume_min, 0.01, 50.0, 2, 0.01, 10, 1) for n in self.names]
+
+    def watch(self, symbol):
+        pass
+
+    def bars(self, symbol, timeframe, count):
+        if timeframe == "1h" and count == 25:
+            return [[i, 0, 0, 0, 100.0] for i in range(24)] + [[24, 0, 0, 0, 100 * (1 + self.moves[symbol])]]
+        return flat()[-count:]
+
+    def tick(self, symbol):
+        return self.price[symbol]
+
+    def positions(self):
+        return list(self.open_positions)
+
+    def loss_per_lot(self, symbol, side, price, sl):
+        return abs(price - sl) * self.per_lot
+
+    def margin(self, symbol, side, volume, price):
+        return volume * 100
+
+    def open(self, symbol, side, volume, price, sl, tp, magic, comment, filling):
+        self.sent.append(("open", symbol, side, volume, sl, tp, magic, filling))
+        answer = self.answers.pop(0) if self.answers else Answer(10009, "done")
+        if answer and answer.code == 10009:
+            ticket = 100 + len(self.sent)
+            self.open_positions.append(Position(ticket, symbol, side, volume, price, sl, tp, magic, 10**9))
+        return answer
+
+    def shut(self, pos, price, filling):
+        self.sent.append(("close", pos.symbol, pos.ticket))
+        answer = self.answers.pop(0) if self.answers else Answer(10009, "done")
+        if answer and answer.code == 10009:
+            self.open_positions.remove(pos)
+            self.outcomes[pos.ticket] = (12.5, "closed")
+        return answer
+
+    def outcome(self, ticket):
+        return self.outcomes.get(ticket)
+
+
+class Rig:
+    def __init__(self, defaults, monkeypatch):
+        self.cfg = defaults
+        self.terminal = FakeTerminal()
+        self.telegram = Telegram("t", CHAT)
+        self.said, self.updates = [], []
+        self.telegram.send = self.said.append
+        self.telegram.call = lambda method, **params: {
+            "ok": True, "result": [u for u in self.updates if params["offset"] in (-1, 0) or u["update_id"] >= params["offset"]][-1 if params["offset"] == -1 else 0:]
+        }
+        self.bot = Mt5Bot(defaults, Store(":memory:", 0.0), self.terminal, self.telegram)
+        self.plans = {}  # style name -> Setup, for the newest candle
+        monkeypatch.setattr(mt5_module, "setup", lambda style, _bars: self.plans.get(style.name))
+        self.exits = {}
+        monkeypatch.setattr(mt5_module, "leave", lambda style, _b, _side, held: self.exits.get(style.name, ""))
+        self.candle = 0
+        self.terminal.bars = self.bars
+
+    def bars(self, symbol, timeframe, count):
+        if timeframe == "1h" and count == 25:
+            return FakeTerminal.bars(self.terminal, symbol, timeframe, count)
+        return [[self.candle, 100, 101, 99, 100.0]]
+
+    def tick(self, new_candle=True):
+        self.candle += new_candle
+        self.bot.tick()
+
+    def type(self, text, chat=CHAT):
+        self.updates.append({"update_id": len(self.updates) + 1, "message": {"chat": {"id": int(chat)}, "text": text}})
+
+    def opened(self):
+        return [s for s in self.terminal.sent if s[0] == "open"]
+
+
+@pytest.fixture
+def rig(defaults, monkeypatch):
+    return Rig(defaults, monkeypatch)
+
+
+# Styles ---------------------------------------------------------------------
+
+
+def test_no_style_trades_a_flat_market_or_a_short_history():
+    for style in styles.STYLES.values():
+        assert setup(style, flat()) is None
+        assert setup(style, flat(100)) is None
+
+
+def test_nitro_follows_a_breakout_in_either_direction():
+    up = flat()
+    up[-1] = [up[-1][0], 100, 104, 100, 103.5]
+    plan = setup(NITRO, up)
+    assert plan.side == 1 and plan.target == pytest.approx(plan.stop * 2) and plan.stop > 0
+    down = flat()
+    down[-1] = [down[-1][0], 100, 100, 96, 96.5]
+    assert setup(NITRO, down).side == -1
+    inside = flat()
+    inside[-1] = [inside[-1][0], 100, 101, 100, 100.9]  # not beyond the earlier highs
+    assert setup(NITRO, inside) is None
+
+
+def trend(n, start, per_bar):
+    return [[i * 3600, start + i * per_bar, start + i * per_bar + 1, start + i * per_bar - 1,
+             start + (i + 1) * per_bar] for i in range(n)]
+
+
+def test_moderate_buys_when_the_averages_cross_inside_the_long_trend():
+    bars = trend(700, 100, 0.5)  # a long rise ...
+    for i in range(640, 690):  # ... a dip that takes the fast average below the slow one ...
+        bars[i][4] = bars[i - 1][4] - 1.2
+    for i in range(690, 700):
+        bars[i][4] = bars[i - 1][4] + 6  # ... and the rise again
+    for b in bars:
+        b[2], b[3] = b[4] + 1, b[4] - 1
+    crossed = [i for i in range(650, 701) if (p := setup(MODERATE, bars[:i])) and p.side == 1]
+    assert len(crossed) == 1  # on the candle of the cross only
+    plan = setup(MODERATE, bars[: crossed[0]])
+    assert plan.target == 0 and plan.stop > 0
+    assert leave(MODERATE, bars[: crossed[0]], 1, 3) == ""
+    assert leave(MODERATE, bars[: crossed[0]], -1, 3) == "trend ended"
+
+
+def test_sniper_waits_for_a_pullback_to_end_inside_the_trend():
+    bars = trend(700, 100, 0.5)
+    for i in range(690, 699):
+        bars[i][4] = bars[i - 1][4] - 2.0  # the pullback
+    bars[699][4] = bars[698][4] + 9.0  # and its end
+    for b in bars:
+        b[2], b[3] = b[4] + 1, b[4] - 1
+    assert setup(SNIPER, bars[:699]) is None  # still falling
+    plan = setup(SNIPER, bars)
+    assert plan.side == 1 and plan.target == pytest.approx(plan.stop * 3)
+    mirror = [[b[0], 1000 - b[1], 1000 - b[3], 1000 - b[2], 1000 - b[4]] for b in bars]
+    assert setup(SNIPER, mirror).side == -1
+
+
+def test_nitro_gives_up_after_its_time_and_the_others_do_not():
+    assert leave(NITRO, flat(), 1, NITRO.max_bars) == "time is up"
+    assert leave(NITRO, flat(), 1, NITRO.max_bars - 1) == ""
+    assert leave(SNIPER, flat(), 1, 10_000) == ""
+
+
+# Trading --------------------------------------------------------------------
+
+
+def test_a_trade_risks_the_share_of_its_style_and_carries_stop_and_target(rig):
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    gold = [s for s in rig.opened() if s[1] == GOLD]
+    assert gold == [("open", GOLD, 1, 1.0, 98.1, 104.1, magic(NITRO), 0)]  # 2% of 10,000 / (2.0 * 100)
+    said = "\n".join(rig.said)
+    assert f"BUY 1 {GOLD}" in said and "risk about 200.00 USD" in said
+
+
+def test_each_style_has_its_own_share(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 0), "moderate": Setup(-1, 2.0, 0), "sniper": Setup(1, 2.0, 0)}
+    rig.tick()
+    assert [(s[2], s[3], s[6] - MAGIC) for s in rig.opened()] == [(1, 1.0, 1), (-1, 0.5, 2), (1, 0.25, 3)]
+    short = rig.opened()[1]
+    assert short[4] == 102.0  # a short sells at the bid, with its stop above
+
+
+def test_one_candle_never_leads_to_two_orders_even_without_an_answer(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"sniper": Setup(1, 2.0, 6.0)}
+    rig.terminal.answers = [None]
+    rig.tick()
+    assert len(rig.opened()) == 1 and "ACTION NEEDED" in rig.said[-1]
+    rig.tick(new_candle=False)
+    rig.tick(new_candle=False)
+    assert len(rig.opened()) == 1
+    rig.tick()  # the next candle may trade again
+    assert len(rig.opened()) == 2
+
+
+def test_a_style_holds_one_trade_per_symbol(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    rig.tick()
+    assert len(rig.opened()) == 1
+
+
+def test_the_top_movers_are_traded_and_the_rest_are_not(rig):
+    rig.plans = {"moderate": Setup(1, 2.0, 0)}
+    rig.tick()
+    assert rig.bot.movers == ["ETHUSD", "SOLUSD", "XRPUSD"]
+    assert sorted(s[1] for s in rig.opened()) == ["ETHUSD", "SOLUSD", GOLD, "XRPUSD"]
+    assert any("Biggest crypto movers" in s and "ETHUSD -8.0%" in s for s in rig.said)
+
+
+def test_a_coin_that_left_the_movers_keeps_its_trade_managed_but_gets_no_new_one(rig):
+    rig.plans = {"moderate": Setup(1, 2.0, 0)}
+    rig.tick()
+    rig.terminal.moves["BTCUSD"], rig.bot.movers_at = 0.5, 0.0
+    rig.plans, rig.exits = {}, {"moderate": "trend ended"}
+    rig.tick()
+    assert "XRPUSD" not in rig.bot.movers
+    assert ("close", "XRPUSD") in [s[:2] for s in rig.terminal.sent]
+    assert any(s.startswith("CLOSED moderate XRPUSD long: +12.50 USD") for s in (rig.tick(False) or rig.said))
+
+
+def test_switches_from_telegram(rig):
+    rig.tick()
+    rig.type("/off nitro gold")
+    rig.type("/off btcusd")
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0), "sniper": Setup(1, 2.0, 6.0)}
+    rig.tick()
+    assert rig.bot.off("nitro") and rig.bot.off("gold") and rig.bot.off("BTCUSD")
+    assert {s[6] for s in rig.opened()} == {magic(SNIPER)} and GOLD not in {s[1] for s in rig.opened()}
+    assert any("Styles: nitro OFF, moderate on, sniper on" in s for s in rig.said)
+    rig.type("/on all")
+    rig.type("/off crypto")
+    rig.tick()
+    assert not rig.bot.off("nitro") and not rig.bot.off("gold") and not rig.bot.off("btcusd")
+    assert GOLD in {s[1] for s in rig.opened()}
+
+
+def test_commands_from_another_chat_and_from_before_the_start_are_ignored(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.type("/pause")  # typed while the bot was off
+    rig.tick()
+    assert rig.bot.store.get("halted") == ""
+    rig.type("/pause", chat="666")
+    rig.tick()
+    assert rig.bot.store.get("halted") == ""
+    rig.type("/pause")
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert rig.bot.store.get("halted") == "paused by you" and rig.opened() == []
+    rig.type("/resume")
+    rig.type("/status")
+    rig.type("/frobnicate")
+    rig.tick()
+    assert rig.opened() and "demo account 7" in "\n".join(rig.said) and "Commands:" in rig.said[-2]
+
+
+def test_an_unknown_name_switches_nothing(rig):
+    rig.tick()
+    assert "I do not know dogs" in rig.bot.command("/off nitro dogs")
+    assert not rig.bot.off("nitro")
+
+
+def test_telegram_trouble_does_not_stop_trading(rig):
+    rig.telegram.call = lambda *_a, **_k: 1 / 0
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert rig.opened()
+
+
+def test_daily_loss_limit_and_drawdown_halt(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.tick()
+    rig.terminal.equity = 9_690.0  # 3.1% down today
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert rig.opened() == [] and any("Daily loss limit" in s for s in rig.said)
+    assert "no new trades today" in rig.bot.command("/resume")
+    rig.terminal.equity = 8_400.0
+    rig.bot.store.set(loss_day="", day_start="8400.0")
+    rig.tick()
+    assert rig.bot.store.get("halted") == DRAWDOWN and rig.opened() == []
+    assert sum("HALTED" in s for s in rig.said) == 1
+    assert rig.bot.command("resume") == "New trades are on."
+    rig.tick()
+    assert rig.opened() and rig.bot.store.get("halted") == ""
+
+
+def test_open_risk_is_capped_across_all_trades(rig, defaults):
+    rig.bot.m = dataclasses.replace(defaults.mt5, max_open_risk=0.03)
+    rig.plans = {"nitro": Setup(1, 2.0, 0)}
+    rig.tick()
+    volumes = [s[3] for s in rig.opened()]
+    assert volumes == [1.0, 0.5]  # 2%, then the 1% that is left, then nothing
+    assert not any("smallest trade" in s for s in rig.said)
+
+
+def test_skips_that_protect_the_account(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.terminal.price[GOLD] = (100.0, 100.5)  # the spread is a quarter of the stop distance
+    rig.tick()
+    rig.terminal.price[GOLD] = (101.2, 101.3)  # the price has run more than half the stop already
+    rig.tick()
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.terminal.volume_min, rig.bot.names = 5.0, {}
+    rig.tick()
+    assert rig.opened() == [] and "smallest trade the broker allows" in rig.said[-1]
+    rig.terminal.volume_min, rig.bot.names, rig.terminal.allowed = 0.01, {}, False
+    rig.tick()
+    assert rig.opened() == [] and "Algo Trading" in rig.said[-1]
+
+
+def test_an_account_with_one_position_per_symbol_does_not_stack_styles(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.terminal.hedging = False
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0), "sniper": Setup(-1, 2.0, 6.0)}
+    rig.tick()
+    assert len(rig.opened()) == 1
+
+
+def test_another_way_of_filling_is_tried_when_the_broker_refuses_the_first(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.terminal.answers = [Answer(10030, "Unsupported filling mode")]
+    rig.tick()
+    assert [s[7] for s in rig.opened()] == [0, 1] and len(rig.terminal.open_positions) == 1
+
+
+def test_a_refusal_is_reported_and_someone_elses_trades_are_left_alone(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.terminal.open_positions.append(Position(1, GOLD, 1, 3.0, 90.0, 0.0, 0.0, 0, 5))  # by hand
+    rig.plans, rig.exits = {"nitro": Setup(1, 2.0, 4.0)}, {"nitro": "time is up"}
+    rig.terminal.answers = [Answer(10019, "No money")]
+    rig.tick()
+    assert "refused" in rig.said[-1] and "No money" in rig.said[-1]
+    rig.plans = {}
+    rig.tick()
+    assert [p.ticket for p in rig.terminal.open_positions] == [1]
+    assert all(s[0] != "close" for s in rig.terminal.sent)
+
+
+def test_a_trade_that_hit_its_stop_is_reported_once(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"sniper": Setup(1, 2.0, 6.0)}
+    rig.tick()
+    pos = rig.terminal.open_positions.pop()
+    rig.plans = {}
+    rig.tick()  # MetaTrader has not booked it yet
+    rig.terminal.outcomes[pos.ticket] = (-50.0, "stop-loss")
+    rig.tick()
+    rig.tick()
+    assert [s for s in rig.said if s.startswith("CLOSED")] == [f"CLOSED sniper {GOLD} long: -50.00 USD (stop-loss)"]
+
+
+def test_an_outage_is_reported_after_five_minutes_and_when_it_ends(rig, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(mt5_module.time, "monotonic", lambda: clock[0])
+    rig.terminal.down = True
+    rig.bot._outage(Mt5Error("x"))
+    assert rig.said == []
+    clock[0] += 301
+    rig.bot._outage(Mt5Error("x"))
+    assert "has not answered" in rig.said[-1]
+    rig.terminal.down = False
+    rig.tick()
+    assert "MetaTrader 5 answers again." in rig.said
+
+
+# Command line ---------------------------------------------------------------
+
+
+def test_a_real_account_needs_the_owners_yes(rig, monkeypatch):
+    rig.terminal.real = True
+    monkeypatch.delenv("I_ACCEPT_LIVE_TRADING_RISK", raising=False)
+    with pytest.raises(config.ConfigError, match="REAL account"):
+        cli.mt5_account(rig.bot)
+    monkeypatch.setenv("I_ACCEPT_LIVE_TRADING_RISK", "yes")
+    assert cli.mt5_account(rig.bot).startswith("REAL account 7")
+    rig.terminal.real = False
+    monkeypatch.delenv("I_ACCEPT_LIVE_TRADING_RISK")
+    assert cli.mt5_account(rig.bot).startswith("demo account 7")
+
+
+def test_without_the_metatrader_package_the_bot_says_what_to_do():
+    from bot.terminal import Terminal
+
+    with pytest.raises(Mt5Error, match="setup-mt5.bat"):
+        Terminal()
+
+
+# Found by the review ---------------------------------------------------------
+
+
+def test_signing_in_to_a_real_account_while_the_bot_runs_stops_new_trades(rig, monkeypatch):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"sniper": Setup(1, 2.0, 6.0)}
+    rig.tick()
+    assert len(rig.opened()) == 1
+    rig.terminal.open_positions.clear()
+    rig.terminal.real, rig.terminal.login, rig.terminal.equity = True, 8, 50_000.0
+    rig.tick()
+    rig.tick()
+    assert len(rig.opened()) == 1
+    assert sum("REAL account. No new trades" in s for s in rig.said) == 1
+    assert any("now signed in to REAL account 8" in s for s in rig.said)
+    # The limits of the other account do not carry over.
+    assert rig.bot.store.number("day_start") == 50_000.0 and rig.bot.store.number("peak") == 50_000.0
+    monkeypatch.setenv("I_ACCEPT_LIVE_TRADING_RISK", "yes")
+    rig.tick()
+    assert len(rig.opened()) == 2 and rig.opened()[1][3] == 1.25  # 0.5% of 50,000
+
+
+def test_another_product_with_a_similar_name_is_not_taken_for_gold(rig):
+    def offered(*names):
+        rig.terminal.names, rig.bot.names = list(names), {}
+        rig.bot._find_symbols()
+        gold = rig.bot.names.get("XAUUSD")
+        return gold and gold.name
+
+    assert offered("XAUUSD247", "XAUUSD-ECN") == "XAUUSD-ECN"
+    assert offered("XAUUSD247", "XAUUSD.s", "XAUUSD") == "XAUUSD"
+    assert offered("XAUUSDm", "XAUUSD247") == "XAUUSDm"
+    assert offered("XAUUSD247", "XAUUSDX") == "XAUUSDX"
+    assert offered("XAUUSD247", "XAUUSD.std") == "XAUUSD.std"
+    assert offered("XAUUSD247") is None and "offers no symbol named XAUUSD" in rig.said[-1]
+
+
+def test_the_movers_wait_until_every_coin_can_be_ranked(rig):
+    whole = rig.terminal.bars
+
+    def partly(symbol, timeframe, count):
+        if symbol == "ETHUSD" and count == 25:
+            return []  # MetaTrader is still fetching its history
+        return whole(symbol, timeframe, count)
+
+    rig.terminal.bars = partly
+    rig.tick()
+    assert rig.bot.movers == [] and not any("Biggest" in s for s in rig.said)
+    rig.terminal.bars = whole
+    rig.tick()
+    assert rig.bot.movers == ["ETHUSD", "SOLUSD", "XRPUSD"]
+
+
+def test_no_entry_on_a_candle_that_finished_before_the_last_trade_ended(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    rig.tick()  # a new candle with a signal, while the trade is open
+    pos = rig.terminal.open_positions.pop()  # stopped out
+    rig.terminal.outcomes[pos.ticket] = (-200.0, "stop-loss")
+    rig.tick(new_candle=False)
+    assert len(rig.opened()) == 1
+    rig.tick()
+    assert len(rig.opened()) == 2
+
+
+def test_no_entry_on_a_candle_that_finished_while_the_style_was_switched_off(rig):
+    rig.bot.store.set(**{"off:crypto": "1", "off:nitro": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    rig.bot.command("/on nitro")
+    rig.tick(new_candle=False)
+    assert rig.opened() == []
+    rig.tick()
+    assert len(rig.opened()) == 1
+
+
+def test_a_price_that_has_left_the_signal_in_either_direction_is_not_chased(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.terminal.price[GOLD] = (98.7, 98.8)
+    rig.tick()
+    assert rig.opened() == []
+
+
+def test_a_refused_first_look_at_telegram_does_not_replay_old_commands(rig):
+    rig.type("/pause")  # typed while the bot was off
+    answer = rig.telegram.call
+    rig.telegram.call = lambda *_a, **_k: {"ok": False, "error_code": 409}
+    rig.tick()
+    rig.telegram.call = answer
+    rig.tick()
+    rig.tick()
+    assert rig.bot.store.get("halted") == ""
+
+
+def test_ordinary_chat_is_not_a_command(rig):
+    rig.tick()
+    rig.type("pause")
+    rig.type("resume the film later")
+    rig.tick()
+    assert rig.bot.store.get("halted") == "" and not any("Commands:" in s for s in rig.said)
+
+
+def test_a_lost_connection_is_not_blamed_on_the_algo_trading_button(rig):
+    rig.terminal.connected = False
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert any("lost its connection to the broker" in s for s in rig.said) and rig.opened() == []
+    assert not any("Algo Trading" in s for s in rig.said)
+
+
+def test_a_fault_after_the_account_answered_is_still_an_outage(rig, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(mt5_module.time, "monotonic", lambda: clock[0])
+
+    def broken():
+        raise Mt5Error("Could not read the open positions")
+
+    rig.terminal.positions = broken
+    for _ in range(3):
+        try:
+            rig.tick()
+        except Mt5Error as e:
+            rig.bot._outage(e)
+        clock[0] += 200
+    assert sum("has not answered" in s for s in rig.said) == 1

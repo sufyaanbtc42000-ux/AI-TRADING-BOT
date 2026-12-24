@@ -1,0 +1,5 @@
+# The order code was checked against exactly this version of ccxt.
+ccxt==4.5.98
+python-dotenv>=1,<2
+requests>=2.31,<3
+pytest>=8
