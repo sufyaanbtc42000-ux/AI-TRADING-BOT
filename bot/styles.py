@@ -68,6 +68,10 @@ def _ema_lines(candles):
     return closes, [ema(closes, n) for n in (20, 55, 200, 233, 987)]
 
 
+def enough(style: Style, candles) -> bool:
+    return len(candles) >= (EMA_WARMUP if style is EMA else WARMUP)
+
+
 def setup(style: Style, candles: list[list[float]]) -> Setup | None:
     """What the newest finished candle calls for, if anything."""
     if len(candles) < (EMA_WARMUP if style is EMA else WARMUP):
@@ -127,7 +131,7 @@ def leave(style: Style, candles: list[list[float]], side: int, bars_held: int) -
     take-profit rest with the broker and need no help from here."""
     if style.max_bars and bars_held >= style.max_bars:
         return "time is up"
-    if style is EMA and len(candles) >= EMA_WARMUP:
+    if style is EMA and len(candles) >= WARMUP:  # the exit lines need no long run of candles
         closes, (e20, e55, e200, _e233, _e987) = _ema_lines(candles)
         if (e55[-1] - e55[-2]) * side < 0:
             return "the 55 EMA changed colour"

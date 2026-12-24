@@ -750,3 +750,34 @@ def test_the_ema_style_finds_btc_even_when_it_is_not_on_the_movers_list(rig):
     rig.plans = {"ema": Setup(-1, 2.0, 0)}
     rig.tick()
     assert sorted(s[1] for s in rig.opened()) == ["BTCUSD", GOLD]
+
+
+def test_the_ema_style_says_so_when_metatrader_has_too_few_candles(rig, monkeypatch):
+    monkeypatch.setattr(mt5_module, "enough", lambda style, bars: style.name != "ema")
+    rig.bars = rig.terminal.bars = lambda symbol, tf, count: (
+        FakeTerminal.bars(rig.terminal, symbol, tf, count) if count == 25 else [[rig.candle, 100, 101, 99, 100.0]] * 2
+    )
+    rig.plans = {"ema": Setup(1, 2.0, 0)}
+    rig.tick()
+    assert rig.opened() == [] and sum("EMA cannot trade" in s for s in rig.said) == 2
+    monkeypatch.setattr(mt5_module, "enough", lambda style, bars: True)
+    rig.tick(new_candle=False)  # the same candle still counts once the history is there
+    assert len(rig.opened()) == 2
+
+
+def test_the_ema_style_goes_first_and_reads_only_its_own_symbols(rig):
+    asked = []
+    whole = rig.terminal.bars
+    rig.terminal.bars = lambda s, tf, n: asked.append((s, n)) or whole(s, tf, n)
+    rig.plans = {"ema": Setup(1, 2.0, 0), "nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert {s for s, n in asked if n == 3000} == {GOLD, "BTCUSD"}
+    assert [s[6] - MAGIC for s in rig.opened() if s[1] == GOLD] == [4, 1]
+
+
+def test_the_ema_exits_work_with_a_short_history():
+    bars = _trend()[-700:]
+    for _ in range(3):
+        p = bars[-1][4] - 8.0
+        bars.append([bars[-1][0] + 3600, p, p + 0.5, p - 0.5, p])
+    assert leave(styles.EMA, bars, 1, 5) == "the 55 EMA changed colour"

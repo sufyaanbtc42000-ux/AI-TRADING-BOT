@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from .config import Config
 from .store import Store
-from .styles import BARS, STYLES, Style, leave, setup
+from .styles import STYLES, Style, enough, leave, setup
 from .telegram import Telegram
 from .terminal import BAD_FILLING, DONE, FILLINGS, MARKET_CLOSED, UNCLEAR
 from .terminal import Account, Mt5Error, Position, Symbol
@@ -416,9 +416,10 @@ class Mt5Bot:
 
     def _trade(self, symbol: str, positions: list[Position], account: Account) -> None:
         info = self._symbol(symbol)
-        for style in STYLES.values():
+        # A style that keeps to its own symbols is the main one there and goes first.
+        for style in sorted(STYLES.values(), key=lambda s: not s.only):
             mine = [p for p in positions if p.symbol == symbol and self._style(p) is style]
-            if not mine and info is None:
+            if not mine and (info is None or (style.only and symbol not in self._own(style))):
                 continue
             self.terminal.watch(symbol)
             bars = self.terminal.bars(symbol, style.timeframe, style.bars)
@@ -430,6 +431,16 @@ class Mt5Bot:
                 if why:
                     self._close(pos, info, why)
             key = f"seen:{style.name}:{symbol}"
+            if style.bars > 1000 and len(bars) > 1 and not enough(style, bars):
+                # MetaTrader may still be fetching the history: look again next round.
+                self.telegram.send_once(
+                    f"short:{style.name}:{symbol}",
+                    f"{style.name.upper()} cannot trade {symbol} yet: MetaTrader 5 has only {len(bars)} "
+                    f"of the {style.bars} {style.timeframe} candles it needs. Scroll that chart back in "
+                    "MetaTrader to load more.", 6 * 3600,
+                )
+                continue
+            self.telegram.forget(f"short:{style.name}:{symbol}")
             if self.store.get(key) == str(bars[-1][0]):
                 continue
             # Marked before anything is sent, so one candle can never lead to two orders.
@@ -486,6 +497,11 @@ class Mt5Bot:
         budget = account.equity * getattr(self.m, f"risk_{style.name}")
         room = account.equity * self.m.max_open_risk - self._open_risk(positions)
         if room < budget * 0.5:  # the open trades already carry what the account may risk
+            if style.only:
+                self.telegram.send_once(
+                    f"room:{tag}", f"Skipped a {tag} signal: the open trades already use up the "
+                    "risk the account may carry.", 3600,
+                )
             return skip("the open trades use up the risk the account may carry")
         step = info.volume_step or info.volume_min
         volume = min(math.floor(min(budget, room) / per_lot / step + 1e-9) * step, info.volume_max)
