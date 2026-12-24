@@ -250,7 +250,7 @@ def test_switches_from_telegram(rig):
     rig.tick()
     assert rig.bot.off("nitro") and rig.bot.off("gold") and rig.bot.off("BTCUSD")
     assert {s[6] for s in rig.opened()} == {magic(SNIPER)} and GOLD not in {s[1] for s in rig.opened()}
-    assert any("Styles: nitro OFF, moderate on, sniper on" in s for s in rig.said)
+    assert any("Styles: nitro OFF, moderate on, sniper on, ema on" in s for s in rig.said)
     rig.type("/on all")
     rig.type("/off crypto")
     rig.tick()
@@ -689,3 +689,64 @@ def test_the_styles_mark_a_setup_that_breaks_one_rule():
     clean = flat()
     clean[-1] = [clean[-1][0], 100, 104, 100, 103.5]
     assert setup(NITRO, clean).doubt == ""
+
+
+# The EMA style ----------------------------------------------------------------
+
+
+def _trend(up=True, n=3000):
+    """A long slide, then a rise that lifts the price over every line one after another."""
+    bars, price = [], 200.0
+    for i in range(n):
+        price += -0.02 if i < n - 300 else 0.12
+        p = price if up else 400.0 - price
+        bars.append([i * 3600, p, p + 0.5, p - 0.5, p])
+    return bars
+
+
+def test_the_ema_style_trades_the_candle_on_which_all_five_lines_come_into_line():
+    for up in (True, False):
+        bars, found = _trend(up), []
+        for end in range(2500, len(bars) + 1):
+            plan = setup(styles.EMA, bars[:end])
+            if plan:
+                found.append((end, plan))
+        # Asked once when only the 987 EMA is still in the way, then one clean signal.
+        assert [bool(p.doubt) for _e, p in found] == [True, False]
+        assert "golden 987 EMA" in found[0][1].doubt
+        end, plan = found[1]
+        assert plan.side == (1 if up else -1) and plan.target == 0 and plan.stop > 0
+        closes, lines = styles._ema_lines(bars[:end])
+        assert all((closes[-1] - line[-1]) * plan.side > 0 for line in (lines[3], lines[4]))  # 233 and 987
+        assert leave(styles.EMA, bars[:end], plan.side, 5) == ""
+    assert setup(styles.EMA, _trend()[:2499]) is None  # too few candles for the 987 EMA
+
+
+def test_the_ema_style_leaves_when_the_55_changes_colour():
+    bars = _trend()
+    for i in range(3):
+        p = bars[-1][4] - 8.0
+        bars.append([bars[-1][0] + 3600, p, p + 0.5, p - 0.5, p])
+    assert leave(styles.EMA, bars, 1, 5) == "the 55 EMA changed colour"
+
+
+def test_the_ema_style_keeps_to_gold_and_btc_whatever_the_movers_are(rig):
+    rig.plans = {"ema": Setup(1, 2.0, 0)}
+    rig.tick()
+    assert "BTCUSD" not in rig.bot.movers
+    assert sorted(s[1] for s in rig.opened()) == ["BTCUSD", GOLD]
+    assert all(s[3] == 0.5 for s in rig.opened())  # 1% of 10,000 over a 2.0 stop
+    assert f"EMA took a trade: BUY 0.5 {GOLD}" in "\n".join(rig.said)
+    said = rig.bot.status()
+    assert "EMA (1h candles): holds" in said and "ETHUSD" not in said.split("EMA (1h")[1].split("\n")[0]
+    assert rig.terminal.open_positions[0].magic == MAGIC + 4
+    rig.bot.command("/off ema")
+    assert "EMA (1h candles): holds" in rig.bot.status() and "Styles: nitro on, moderate on, sniper on, ema OFF" in rig.bot.status()
+
+
+def test_the_ema_style_finds_btc_even_when_it_is_not_on_the_movers_list(rig):
+    rig.bot.cfg = dataclasses.replace(rig.bot.cfg, mt5=dataclasses.replace(rig.bot.cfg.mt5, crypto=["ETHUSD"]))
+    rig.bot.m = rig.bot.cfg.mt5
+    rig.plans = {"ema": Setup(-1, 2.0, 0)}
+    rig.tick()
+    assert sorted(s[1] for s in rig.opened()) == ["BTCUSD", GOLD]

@@ -56,6 +56,7 @@ class Mt5Config:
     risk_nitro: float
     risk_moderate: float
     risk_sniper: float
+    risk_ema: float
     max_open_risk: float
     max_spread: float
 
@@ -179,7 +180,7 @@ def validate(cfg: Config) -> None:
     need(bool(m.gold) and len(set(m.crypto)) == len(m.crypto), "mt5: gold is empty or crypto has duplicates")
     need(0 <= m.movers <= 10, "mt5: movers must be between 0 and 10")
     need(m.poll_seconds >= 5, "mt5: poll_seconds must be at least 5")
-    for risk in (m.risk_nitro, m.risk_moderate, m.risk_sniper):
+    for risk in (m.risk_nitro, m.risk_moderate, m.risk_sniper, m.risk_ema):
         need(0 < risk <= 0.05, "mt5: each risk must be between 0 and 0.05")
     need(0 < m.max_open_risk <= 0.5, "mt5: max_open_risk must be between 0 and 0.5")
     need(0 < m.max_spread < 1, "mt5: max_spread must be between 0 and 1")

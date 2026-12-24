@@ -29,7 +29,7 @@ ASK_SECONDS = 600
 DRAWDOWN = "maximum drawdown reached"
 HELP = """Commands:
 /status - account, open trades and switches
-/on NAME, /off NAME - NAME is nitro, moderate, sniper, gold, crypto, a symbol such as BTCUSD, or all
+/on NAME, /off NAME - NAME is nitro, moderate, sniper, ema, gold, crypto, a symbol such as BTCUSD, or all
 /pause, /resume - stop or allow all new trades
 /yes N, /no N - answer question N about a setup that nearly fits
 /off ask - never ask: skip setups that break a rule (/on ask to be asked again)
@@ -107,6 +107,7 @@ class Mt5Bot:
             self._pick_movers()
         held = {p.symbol for p in positions}
         wanted = [self.names[self.m.gold].name] if self.m.gold in self.names else []
+        wanted += [n for style in STYLES.values() for n in self._own(style)]
         for symbol in dict.fromkeys([*held, *wanted, *self.movers]):
             try:
                 self._trade(symbol, positions, account)
@@ -148,7 +149,8 @@ class Mt5Bot:
     def _find_symbols(self) -> None:
         """Brokers add their own endings, such as XAUUSD.s or BTCUSD-ECN."""
         offered = [s for s in self.terminal.symbols() if s.tradable]
-        for want in [self.m.gold, *self.m.crypto]:
+        own = [n for style in STYLES.values() for n in style.only if n != "gold"]
+        for want in dict.fromkeys([self.m.gold, *self.m.crypto, *own]):
             # An ending such as ".s", "-ECN", "+" or "m" is the same product. More letters
             # or digits, as in XAUUSD247, make another one.
             fits = [
@@ -160,6 +162,11 @@ class Mt5Bot:
                 self.names[want] = min(fits, key=lambda s: len(s.name))
         if self.m.gold not in self.names:
             self.telegram.send_once("nogold", f"Your broker offers no symbol named {self.m.gold}.")
+
+    def _own(self, style: Style) -> list[str]:
+        """The broker's names of the symbols a style keeps to."""
+        wants = [self.m.gold if n == "gold" else n for n in style.only]
+        return [self.names[w].name for w in wants if w in self.names]
 
     def _symbol(self, name: str) -> Symbol | None:
         return next((s for s in self.names.values() if s.name == name), None)
@@ -209,6 +216,8 @@ class Mt5Bot:
             return "daily loss limit"
         if self.off(style.name) or self.off(group) or self.off(symbol):
             return "switched off"
+        if style.only:
+            return "" if symbol in self._own(style) else "not one of its symbols"
         if group == "crypto" and symbol not in self.movers:
             return "no longer among the biggest movers"
         return ""
@@ -306,8 +315,8 @@ class Mt5Bot:
             everything = ours = []
             lines.append(f"Open trades unknown: {e}")
         gold = self.names.get(self.m.gold)
-        universe = [*([gold.name] if gold else []), *self.movers]
         for style in STYLES.values():
+            universe = self._own(style) if style.only else [*([gold.name] if gold else []), *self.movers]
             held = [p for p in ours if self._style(p) is style]
             parts = [
                 f"holds {p.symbol} {'long' if p.side > 0 else 'short'} {p.volume:g} from {p.price:g}, stop {p.sl:g}"
@@ -412,7 +421,7 @@ class Mt5Bot:
             if not mine and info is None:
                 continue
             self.terminal.watch(symbol)
-            bars = self.terminal.bars(symbol, style.timeframe, BARS)
+            bars = self.terminal.bars(symbol, style.timeframe, style.bars)
             if not bars:
                 continue
             for pos in mine:
