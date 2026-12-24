@@ -10,14 +10,9 @@ if errorlevel 1 goto failed
 rem Switching to a main branch without the bot would remove it from this folder.
 git cat-file -e origin/main:start.bat 2>nul
 if errorlevel 1 goto notmerged
-git checkout main
-if errorlevel 1 goto failed
-git merge --ff-only origin/main
-if errorlevel 1 goto failed
-.venv\Scripts\python.exe -m pip install -q -r requirements.txt
-if errorlevel 1 goto failed
-echo Updated. Run start.bat to start the bot again.
-goto done
+rem The update may replace this very file, and Windows reads a batch file one line
+rem at a time while running it. So everything from here on is a single line.
+git checkout main && git merge --ff-only origin/main && .venv\Scripts\python.exe -m pip install -q -r requirements.txt && echo Updated. Run start.bat to start the bot again. & pause & exit /b
 
 :nosetup
 echo Run setup.bat first.

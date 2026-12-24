@@ -44,8 +44,9 @@ class Telegram:
             self.send(text)
 
     def forget(self, key: str) -> None:
-        """Let send_once() send this key again straight away."""
-        self.sent_at.pop(key, None)
+        """Let send_once() send this key, and any "key:..." below it, again straight away."""
+        for known in [k for k in self.sent_at if k == key or k.startswith(f"{key}:")]:
+            del self.sent_at[known]
 
     def flush(self) -> None:
         """Deliver what is queued. Anything that fails is kept and retried later."""
@@ -53,7 +54,8 @@ class Telegram:
         while self.outbox and self.retry_at <= time.monotonic() < give_up:
             try:
                 reply = self.call("sendMessage", chat_id=self.chat_id, text=self.outbox[0])
-            except requests.RequestException as e:
+                reply.get("ok")
+            except Exception as e:
                 # The exception text contains the URL, and so the token. Log only its type.
                 log.warning("Telegram unreachable (%s), will retry", type(e).__name__)
                 self.retry_at = time.monotonic() + 30

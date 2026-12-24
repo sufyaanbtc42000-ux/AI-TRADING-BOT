@@ -115,7 +115,7 @@ class Rig:
         self.now = 10_000 * STEP
         self.signal = Signal(False, False, 2.0)
         monkeypatch.setattr(Engine, "_now_ms", staticmethod(lambda: self.now))
-        self.market.candles = lambda _s, n: [[self.now - STEP - self.now % STEP]] * n
+        self.market.candles = lambda _s, n, _now=None: [[self.now - STEP - self.now % STEP]] * n
         self.market.refresh = lambda: None
         monkeypatch.setattr(engine_module, "signals", lambda _c, _s: [self.signal])
 
@@ -307,7 +307,7 @@ def test_no_new_candle_from_the_exchange_is_reported(rig):
     rig.tick()
     rig.messages.clear()
     stale = [[rig.now - 2 * STEP]] * 600
-    rig.market.candles = lambda _s, _n: stale
+    rig.market.candles = lambda _s, _n, _now=None: stale
     rig.now += STEP + 5 * 60_000
     rig.engine.tick()
     assert not any("no new" in m for m in rig.messages)  # five minutes late is normal
@@ -352,6 +352,57 @@ def test_resume_typed_during_a_loop_is_not_undone(rig):
     rig.store.raise_peak = resume_in_the_middle
     rig.engine.tick()
     assert rig.store.get("halted") == "" and rig.store.number("peak") == 800
+
+
+def test_trouble_that_comes_back_is_reported_again_at_once(live):
+    live.telegram.send_once = lambda key, text, every=6 * 3600: Telegram.send_once(
+        live.telegram, key, text, every
+    )
+    live.tick(enter=True)
+    live.messages.clear()
+    good = live.client.fetch_order
+    bad = lambda *_a: (_ for _ in ()).throw(ccxt.AuthenticationError("key expired"))
+    for fetch_order, expected in ((bad, 1), (bad, 1), (good, 1), (bad, 2)):
+        live.client.fetch_order = fetch_order
+        live.engine.tick()
+        assert len([m for m in live.messages if "key expired" in m]) == expected
+
+
+def test_a_wrong_pc_clock_is_reported_and_the_exchange_clock_is_used(rig, monkeypatch):
+    monkeypatch.setattr(Engine, "clock_ms", 0)  # put back after the test
+    rig.market.clock_error = lambda: -2 * 3600_000  # this PC is two hours fast
+    rig.engine.tick()
+    assert Engine.clock_ms == -2 * 3600_000
+    assert any("clock is 120 minutes fast" in m for m in rig.messages)
+    rig.market.clock_error = lambda: 400  # corrected: small differences are ignored
+    rig.engine._refresh_market()
+    assert Engine.clock_ms == 0
+
+
+def test_engine_time_follows_the_exchange_clock(monkeypatch):
+    monkeypatch.setattr(Engine, "clock_ms", -7_200_000)
+    monkeypatch.setattr(engine_module.time, "time", lambda: 1_000_000.0)
+    assert Engine._now_ms() == 1_000_000_000 - 7_200_000
+
+
+def test_clock_error_is_measured_against_the_exchange(cfg, monkeypatch):
+    client = FakeClient()
+    market = Market(client, cfg)
+    assert market.clock_error() == 0  # an exchange that cannot tell the time
+    client.has = {"fetchTime": True}
+    monkeypatch.setattr(exchange_module.time, "time", lambda: 5_000.0)
+    client.fetch_time = lambda: 5_000_000 + 90_000
+    assert market.clock_error() == 90_000
+
+
+def test_a_clock_set_back_does_not_stall_requests(cfg):
+    client = FakeClient()
+    client.lastRestRequestTimestamp = (time.time() + 3600) * 1000  # stamped before the change
+    Market(client, cfg).forget_pacing()
+    assert client.lastRestRequestTimestamp == 0
+    client.lastRestRequestTimestamp = recent = (time.time() - 1) * 1000
+    Market(client, cfg).forget_pacing()
+    assert client.lastRestRequestTimestamp == recent
 
 
 def test_one_bad_minute_does_not_end_the_bot(rig, monkeypatch):
@@ -607,7 +658,11 @@ RAW_ERRORS = [
     ("kraken", 200, '{"error":["EGeneral:Invalid arguments:volume minimum not met"]}', "refused"),
     ("kraken", 200, '{"error":["EGeneral:Permission denied"]}', "refused"),
     ("kraken", 200, '{"error":["EAPI:Invalid key"]}', "refused"),
+    ("kraken", 200, '{"error":["EAPI:Invalid signature"]}', "refused"),
     ("kraken", 200, '{"error":["EService:Market in cancel_only mode"]}', "busy"),
+    ("kraken", 200, '{"error":["EService:Market in post_only mode"]}', "busy"),
+    ("kraken", 200, '{"error":["EService:Market in limit_only mode"]}', "busy"),
+    ("kraken", 200, '{"error":["ETrade:Locked"]}', "unknown"),
     ("kraken", 200, '{"error":["EAPI:Rate limit exceeded"]}', "busy"),
     ("kraken", 200, '{"error":["EAPI:Invalid nonce"]}', "busy"),
     ("kraken", 200, '{"error":["EService:Unavailable"]}', "unknown"),
@@ -652,7 +707,8 @@ def test_only_a_clear_refusal_counts_as_not_executed(name, status, body, expecte
         outcome = "refused"
     except Unknown:
         outcome = "unknown"
-    except exchange_module.BUSY:
+    except ccxt.OperationFailed as e:
+        assert isinstance(e, exchange_module.BUSY)
         outcome = "busy"
     assert outcome == expected
     # Only an unclear answer freezes the pair. The others are safe to try again.
@@ -717,6 +773,7 @@ def kraken_site(cfg, **changes):
     now = int(time.time())
     return client, Site(client, {
         "/0/public/Ticker": {"error": [], "result": {"BTCUSD": {"c": ["100.0", "1"]}}},
+        "/0/public/Time": lambda query: {"error": [], "result": {"unixtime": int(time.time())}},
         "/0/public/OHLC": lambda query: {"error": [], "result": {"BTCUSD": [
             [t, "100", "101", "99", "100", "100", "1", 5]
             for t in range(now - now % 14400 - 700 * 14400, now, 14400)
@@ -759,6 +816,13 @@ def test_check_names_the_kraken_permission_that_is_missing(cfg, tmp_path, monkey
     assert "FAIL  API key: 850.00 USD free in the account, but the bot counts on 1000.00" in out
 
 
+def test_check_notices_a_wrong_pc_clock(cfg, tmp_path, monkeypatch, capsys):
+    two_hours_ago = lambda query: {"error": [], "result": {"unixtime": int(time.time()) - 7200}}
+    client, _site = kraken_site(cfg, **{"/0/public/Time": two_hours_ago})
+    code, out = run_check(cfg, client, tmp_path, monkeypatch, capsys)
+    assert code == 1 and "FAIL  PC clock: it is 720" in out and "seconds fast" in out
+
+
 def test_check_says_so_if_kraken_ever_placed_the_trial_order(cfg, tmp_path, monkeypatch, capsys):
     live_cfg = dataclasses.replace(cfg, mode="live")
     placed = {"error": [], "result": {"descr": {"order": "buy"}, "txid": ["OAAAAA-BBBBB-CCCCCC"]}}
@@ -779,6 +843,7 @@ def test_check_reads_what_a_binance_key_may_do(key, expected, cfg, tmp_path, mon
     now = int(time.time() * 1000)
     site = Site(client, {
         "/api/v3/ticker/24hr": {"symbol": "BTCUSDT", "lastPrice": "100.0"},
+        "/api/v3/time": lambda query: {"serverTime": int(time.time() * 1000)},
         "/api/v3/klines": lambda query: [
             [t, "100", "101", "99", "100", "1", t + STEP - 1, "100", 5, "0", "0", "0"]
             for t in range(now - now % STEP - 700 * STEP, now, STEP)
@@ -825,6 +890,50 @@ def test_impossible_fee_is_replaced_by_an_estimate(live):
 
 
 # Storage, config, Telegram, market data ---------------------------------
+
+
+def test_an_unexpected_error_is_reported_once_and_the_bot_starts_again(cfg, monkeypatch):
+    starts, sent = [], []
+
+    class Flaky:
+        def run(self):
+            starts.append(1)
+            if len(starts) < 4:
+                raise sqlite3.OperationalError("disk I/O error")
+            raise KeyboardInterrupt  # the user stops it
+
+    monkeypatch.setattr(cli, "setup_logging", lambda: None)
+    monkeypatch.setattr(cli, "keep_running", lambda: None)
+    monkeypatch.setattr(cli, "start", lambda _cfg, _telegram: Flaky())
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(Telegram, "send", lambda _self, text: sent.append(text))
+    cli.cmd_run(cfg, None)
+    assert len(starts) == 4
+    assert [m.split(":")[0] for m in sent] == [
+        "Bot hit an unexpected error and is starting again", "Bot stopped by you"]
+    cli.single_instance().close()  # the lock was given back
+
+
+def test_bad_settings_end_the_bot_instead_of_restarting_it(cfg, monkeypatch):
+    def refuse(_cfg, _telegram):
+        raise config.ConfigError("symbols is empty")
+
+    monkeypatch.setattr(cli, "setup_logging", lambda: None)
+    monkeypatch.setattr(cli, "keep_running", lambda: None)
+    monkeypatch.setattr(cli, "start", refuse)
+    with pytest.raises(config.ConfigError):
+        cli.cmd_run(cfg, None)
+    cli.single_instance().close()
+
+
+def test_the_bot_starts_even_if_the_log_file_cannot_be_written(tmp_path, monkeypatch, capsys):
+    (tmp_path / "logs").write_text("a file where the folder should be")
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    seen = {}
+    monkeypatch.setattr(cli.logging, "basicConfig", lambda **kwargs: seen.update(kwargs))
+    cli.setup_logging()
+    assert len(seen["handlers"]) == 1
+    assert "Cannot write logs/bot.log" in capsys.readouterr().out
 
 
 def test_ledger_survives_restart(tmp_path):
@@ -940,6 +1049,21 @@ def test_telegram_failure_is_quiet_and_retried(monkeypatch, caplog):
     telegram.retry_at = 0
     telegram.flush()
     assert not telegram.outbox
+
+
+def test_telegram_answering_nonsense_is_treated_as_unreachable(monkeypatch):
+    telegram = Telegram("TOKEN", "1")
+    monkeypatch.setattr(requests, "post", lambda url, **_k: type("R", (), {"json": lambda _s: ["?"]})())
+    telegram.send("hello")
+    telegram.flush()
+    assert list(telegram.outbox) == ["hello"]
+
+
+def test_forget_also_covers_keys_below_it():
+    telegram = Telegram()
+    telegram.sent_at = {"error:BTC/USD:KeyError": 1.0, "error:BTC/USDT:KeyError": 1.0, "frozen": 1.0}
+    telegram.forget("error:BTC/USD")
+    assert sorted(telegram.sent_at) == ["error:BTC/USDT:KeyError", "frozen"]
 
 
 def test_telegram_never_blocks_trading_and_skips_a_message_it_keeps_refusing(monkeypatch):

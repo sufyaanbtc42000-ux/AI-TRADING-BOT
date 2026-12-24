@@ -195,7 +195,7 @@ def test_ledger_and_exchange_agree_whatever_goes_wrong(chaos, cfg, monkeypatch, 
             store = cli.open_store(cfg)
             store.db.execute("PRAGMA synchronous = OFF")  # only makes the test faster
             market = Market(sim, cfg)
-            market.candles = lambda _s, n: [[clock[0] - STEP]] * n
+            market.candles = lambda _s, n, _now=None: [[clock[0] - STEP]] * n
             return Engine(cfg, store, market, LiveBroker(sim, cfg, store), telegram), store
 
         engine, store = boot()

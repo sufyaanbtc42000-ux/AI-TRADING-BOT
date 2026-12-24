@@ -11,7 +11,7 @@ import ccxt
 import requests
 
 from . import backtest, config
-from .engine import CLI, DRAWDOWN, SPARE_CANDLES, Engine
+from .engine import CLI, CLOCK_TOLERANCE_MS, DRAWDOWN, SPARE_CANDLES, Engine
 from .exchange import LiveBroker, Market, PaperBroker, connect, free_balance
 from .store import Fill, Store
 from .telegram import Telegram
@@ -23,17 +23,19 @@ EXIT_CONFIG = 2  # start.bat does not restart after this
 
 
 def setup_logging() -> None:
-    folder = config.ROOT / "logs"
-    folder.mkdir(exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        handlers=[
-            logging.StreamHandler(),
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
+        folder = config.ROOT / "logs"
+        folder.mkdir(exist_ok=True)
+        handlers.append(
             logging.handlers.RotatingFileHandler(
                 folder / "bot.log", maxBytes=5_000_000, backupCount=5, encoding="utf-8"
-            ),
-        ],
+            )
+        )
+    except OSError as e:  # a full disk, for example, must not keep the bot from starting
+        print(f"Cannot write logs/bot.log ({e}). Messages only appear in this window.")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=handlers
     )
 
 
@@ -111,7 +113,20 @@ def cmd_run(cfg: config.Config, _args) -> None:
     if not telegram.configured:
         log.warning("Telegram is not set up in .env: alerts only go to this window and the log")
     try:
-        start(cfg, telegram).run()
+        while True:
+            try:
+                start(cfg, telegram).run()
+            except config.ConfigError:
+                raise
+            except Exception as e:  # start again here, and say so, rather than die quietly
+                log.exception("Unexpected error, starting again in 60 seconds")
+                telegram.send_once(
+                    "crash",
+                    f"Bot hit an unexpected error and is starting again: "
+                    f"{type(e).__name__}: {str(e)[:300]}",
+                )
+                telegram.flush()
+                time.sleep(60)
     except KeyboardInterrupt:
         telegram.send("Bot stopped by you")
         telegram.flush()
@@ -147,6 +162,15 @@ def cmd_check(cfg: config.Config, _args) -> None:
             raise ValueError("capital is too small for this exchange's minimum order")
         trial[symbol] = (qty, price)
         return f"price {price:,.6g}, {count} candles"
+
+    def clock_check() -> str:
+        error = market.clock_error()
+        if abs(error) > CLOCK_TOLERANCE_MS:
+            raise ValueError(
+                f"it is {abs(error) / 1000:.0f} seconds {'slow' if error > 0 else 'fast'}. "
+                "Turn on automatic time in the Windows settings."
+            )
+        return "matches the exchange's clock"
 
     def telegram_check() -> str:
         telegram = Telegram.from_env()
@@ -208,6 +232,7 @@ def cmd_check(cfg: config.Config, _args) -> None:
     print(f"Mode: {cfg.mode}, exchange: {cfg.exchange}")
     for symbol in cfg.symbols:
         step(symbol, lambda: symbol_check(symbol))
+    step("PC clock", clock_check)
     step("Telegram", telegram_check)
     if cfg.live:
         step("API key", balance_check)

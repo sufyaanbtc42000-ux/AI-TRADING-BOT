@@ -73,9 +73,19 @@ def _refused(error: Exception) -> bool:
     """Whether this error proves that the order was not executed."""
     if isinstance(error, REFUSED):
         return True
-    # ccxt has no class for many of Kraken's order errors. Its other unlisted
-    # errors, such as service timeouts, do not say what happened to the order.
-    return isinstance(error, ccxt.ExchangeError) and "EOrder:" in str(error)
+    # ccxt has no class for many of Kraken's errors. Those about the order or the
+    # API key are refusals. Its other unlisted errors, such as service timeouts,
+    # do not say what happened to the order.
+    text = str(error)
+    return isinstance(error, ccxt.ExchangeError) and ("EOrder:" in text or "EAPI:" in text)
+
+
+def _busy(error: Exception) -> bool:
+    """Whether the order was not taken for now, and the same order may work later."""
+    # "EService:Market in limit_only mode" and the like have no class in ccxt either.
+    return isinstance(error, BUSY) or (
+        type(error) is ccxt.ExchangeError and "EService:Market in" in str(error)
+    )
 
 
 def free_balance(client: ccxt.Exchange, quote: str) -> float:
@@ -115,6 +125,20 @@ class Market:
     def refresh(self) -> None:
         """Reload order rules and the exchange's clock. Both drift over months."""
         self.client.load_markets(True)
+
+    def clock_error(self) -> int:
+        """How many ms this PC's clock is behind the exchange's. Negative if it is ahead."""
+        if not getattr(self.client, "has", {}).get("fetchTime"):
+            return 0
+        asked = time.time()
+        server = self.client.fetch_time()
+        return int(server - (asked + time.time()) / 2 * 1000)
+
+    def forget_pacing(self) -> None:
+        """ccxt spaces its requests by the PC clock. After that clock is set back,
+        it would wait until the old time comes round again."""
+        if getattr(self.client, "lastRestRequestTimestamp", 0) > time.time() * 1000:
+            self.client.lastRestRequestTimestamp = 0
 
     def price(self, symbol: str) -> float:
         price = self.client.fetch_ticker(symbol).get("last")
@@ -202,10 +226,11 @@ class LiveBroker:
         self.store.set_pending(symbol, f"{kind} {qty:.8g}")
         try:
             order = self.client.create_order(symbol, "market", side, qty, price, params)
-        except BUSY:
-            self.store.clear_pending(symbol)
-            raise
         except Exception as e:
+            if _busy(e):
+                self.store.clear_pending(symbol)
+                # Always as a "try again later" error, which the loop knows how to handle.
+                raise e if isinstance(e, BUSY) else ccxt.OnMaintenance(str(e)) from e
             if not _refused(e):
                 raise Unknown(f"{kind} sent but got no clear answer: {e}") from e
             self.store.clear_pending(symbol)

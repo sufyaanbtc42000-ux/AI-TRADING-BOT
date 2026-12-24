@@ -1,5 +1,7 @@
 # Your keys and your settings. They stay on your PC.
-.env
+# Copies such as ".env.txt" or ".env - Copy" hold the same keys.
+.env*
+!.env.example
 config.toml
 
 # Trade records and logs

@@ -16,12 +16,15 @@ log = logging.getLogger(__name__)
 SPARE_CANDLES = 50  # so that a few missing candles do not stop trading
 OUTAGE_SECONDS = 300
 LATE_CANDLE_SECONDS = 900
+CLOCK_TOLERANCE_MS = 30_000
 STOP_ATTEMPTS = 3
 DRAWDOWN = "maximum drawdown reached"
 CLI = r".venv\Scripts\python -m bot"  # how the README tells the user to run commands
 
 
 class Engine:
+    clock_ms = 0  # added to this PC's clock while it differs from the exchange's
+
     def __init__(self, cfg: Config, store: Store, market: Market, broker, telegram: Telegram):
         self.cfg = cfg
         self.store = store
@@ -31,6 +34,7 @@ class Engine:
         self.prices: dict[str, float] = {}
         self.outage_since: float | None = None
         self.no_buys = "the risk limits have not been checked yet"
+        self.clock_checked = False
 
     # Loop ---------------------------------------------------------------
 
@@ -43,12 +47,16 @@ class Engine:
             started = time.monotonic()
             try:
                 self.tick()
+                self.telegram.forget("error:Main loop")
             except Exception as e:  # a bad minute must not end the bot
                 self._problem("Main loop", e)
             self.telegram.flush()
             time.sleep(max(1.0, self.cfg.poll_seconds - (time.monotonic() - started)))
 
     def tick(self) -> None:
+        self.market.forget_pacing()
+        if not self.clock_checked:
+            self._check_clock()
         # Also manage anything still held after its symbol left the config.
         symbols = list(dict.fromkeys([*self.store.positions(), *self.cfg.symbols]))
         errors = self._fetch_prices(symbols)
@@ -68,6 +76,7 @@ class Engine:
         each(self._check_stop)
         try:
             self.no_buys = self._update_limits()
+            self.telegram.forget("error:Risk limits")
         except Exception as e:  # positions must still be looked after
             self.no_buys = "the risk limits could not be checked"
             self._problem("Risk limits", e)
@@ -101,7 +110,7 @@ class Engine:
         if not pos and symbol not in self.cfg.symbols:
             return
         warmup = self.cfg.strategy.warmup
-        candles = self.market.candles(symbol, warmup + SPARE_CANDLES)
+        candles = self.market.candles(symbol, warmup + SPARE_CANDLES, self._now_ms())
         if not candles or candles[-1][0] // self.cfg.timeframe_ms != last_closed:
             # The exchange has not published it yet: look again next time.
             late = self._now_ms() / 1000 - (last_closed + 1) * self.cfg.timeframe_ms / 1000
@@ -299,6 +308,8 @@ class Engine:
                 self._refresh_market()
         elif error:
             self._problem(symbol, error)
+        else:  # so that the same trouble is reported at once if it comes back
+            self.telegram.forget(f"error:{symbol}")
 
     def _track_outage(self, errors: dict[str, Exception]) -> None:
         """Say so if the exchange cannot be used for a while, and when it is back."""
@@ -330,6 +341,26 @@ class Engine:
             self.market.refresh()
         except Exception as e:
             log.warning("Could not refresh the exchange's rules: %s", e)
+        self._check_clock()
+
+    def _check_clock(self) -> None:
+        """Candles close by the exchange's clock, so follow it if this PC's is wrong."""
+        try:
+            error = self.market.clock_error()
+        except Exception as e:
+            log.warning("Could not compare this PC's clock with the exchange's: %s", e)
+            return
+        self.clock_checked = True
+        Engine.clock_ms = error if abs(error) > CLOCK_TOLERANCE_MS else 0
+        if Engine.clock_ms:
+            self.telegram.send_once(
+                "clock",
+                f"This PC's clock is {abs(error) / 60_000:.0f} minutes "
+                f"{'slow' if error > 0 else 'fast'}. The bot goes by the exchange's clock "
+                "for now. Turn on automatic time in the Windows settings.",
+            )
+        else:
+            self.telegram.forget("clock")
 
     def _problem(self, where: str, error: Exception) -> None:
         log.error("%s failed", where, exc_info=error)
@@ -340,7 +371,7 @@ class Engine:
 
     @staticmethod
     def _now_ms() -> int:
-        return int(time.time() * 1000)
+        return int(time.time() * 1000) + Engine.clock_ms
 
     @classmethod
     def last_closed(cls, cfg: Config) -> int:
