@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import ccxt
 
 from .config import Config
-from .exchange import Market, Rejected, StopMissing, Unknown
+from .exchange import CLOCK_TOLERANCE_MS, Market, Rejected, StopMissing, Unknown
 from .store import Fill, Position, Store
 from .strategy import position_size, signals
 from .telegram import Telegram
@@ -19,11 +19,11 @@ OUTAGE_SECONDS = 300
 LATE_CANDLE_SECONDS = 900
 ACCOUNT_CHECK_SECONDS = 3600
 CLOCK_CHECK_SECONDS = 3600
-CLOCK_TOLERANCE_MS = 30_000
 STOP_ATTEMPTS = 3
 SAME_PRESS_SECONDS = 2  # a double tap on Ctrl+C, or a key held down, counts as one press
 WAIT_NOTE = b"Stopping when this step is done. Press Ctrl+C again to stop at once.\r\n"
 DRAWDOWN = "maximum drawdown reached"
+DAILY_LOSS = "daily loss limit reached, buying again after 00:00 UTC"
 CLI = r".venv\Scripts\python -m bot"  # how the README tells the user to run commands
 
 
@@ -45,6 +45,7 @@ class Engine:
         self.working = False  # in the middle of a round
         self.stop_asked: float | None = None  # when Ctrl+C was pressed in the middle of a round
         self.cancelled: dict[str, str | None] = {}  # stop orders that a sale may have cancelled
+        self.missing: dict[str, int] = {}  # the first candle that an empty answer left out
 
     # Loop ---------------------------------------------------------------
 
@@ -139,6 +140,7 @@ class Engine:
                 self.prices[symbol] = self.market.price(symbol)
             except Exception as e:
                 errors[symbol] = e
+                self.prices.pop(symbol, None)  # an old price must not pass for today's
         return errors
 
     def _check_stop(self, symbol: str) -> None:
@@ -162,9 +164,14 @@ class Engine:
             return
         warmup = self.cfg.strategy.warmup
         candles = self.market.candles(symbol, warmup + SPARE_CANDLES, self._now_ms())
-        if not candles or candles[-1][0] // self.cfg.timeframe_ms != last_closed:
-            # The exchange has not published it yet: look again next time.
-            late = self._now_ms() / 1000 - (last_closed + 1) * self.cfg.timeframe_ms / 1000
+        step = self.cfg.timeframe_ms
+        if not candles or candles[-1][0] // step != last_closed:
+            # The exchange has not published it yet: look again next time. How late it is
+            # counts from the close of the first candle that is missing.
+            first = self.missing.setdefault(symbol, last_closed)
+            if candles:
+                first = min(candles[-1][0] // step + 1, last_closed)
+            late = (self._now_ms() - (first + 1) * step) / 1000
             if late > LATE_CANDLE_SECONDS:
                 self.telegram.send_once(
                     f"late:{symbol}",
@@ -172,6 +179,7 @@ class Engine:
                     f"{late / 60:.0f} minutes, so no buy or sell signals. Stop-losses still work.",
                 )
             return
+        self.missing.pop(symbol, None)
         self.telegram.forget(f"late:{symbol}")
         if not pos and len(candles) < warmup:
             self.telegram.send_once(
@@ -292,10 +300,11 @@ class Engine:
         """Why new buys are not allowed right now, or an empty string."""
         if self.no_buys:
             return self.no_buys
+        self._drawdown()  # a sale earlier in this round may have reached the limit
         if self.store.get("halted"):
             return self.store.get("halted")
         if self._daily_loss_hit():
-            return "daily loss limit reached, buying again after 00:00 UTC"
+            return DAILY_LOSS
         return ""
 
     def _daily_loss_hit(self) -> bool:
@@ -331,32 +340,45 @@ class Engine:
                 return f"the bot holds {symbol} and cannot get its price"
         money = self.cfg.quote
         equity = self.equity()
-        today = datetime.fromtimestamp(self._now_ms() / 1000, timezone.utc).date().isoformat()
+        today = self.today()
         last_day = self.store.get("day")
         if last_day != today:
             before = self.store.number("day_start")
             self.store.set(day=today, day_start=repr(equity))
             if last_day:
                 change = equity - before
+                percent = f" ({change / before * 100:+.2f}%)" if before > 0 else ""
                 self.telegram.send(
-                    f"Summary since {last_day}: {change:+,.2f} {money} "
-                    f"({change / before * 100:+.2f}%)\n{self.summary()}"
+                    f"Summary since {last_day}: {change:+,.2f} {money}{percent}\n{self.summary()}"
                 )
                 self._refresh_market()
         self._daily_loss_hit()
+        self._drawdown()
+        return ""
 
+    def _drawdown(self) -> None:
+        """Stop new buys once equity has fallen too far below its highest point."""
+        money = self.cfg.quote
+        equity = self.equity()
         # "halted" is read first: "resume" clears it and the peak at the same time.
         halted = self.store.get("halted")
         self.store.raise_peak(equity)
         peak = self.store.number("peak")
-        if not halted and equity <= peak * (1 - self.cfg.risk.max_drawdown):
+        # Also while paused by the user: one "resume" then lifts both.
+        if halted != DRAWDOWN and equity <= peak * (1 - self.cfg.risk.max_drawdown):
             self.store.set(halted=DRAWDOWN)
+            if equity > 0:
+                what = f"equity {equity:,.2f} is {(1 - equity / peak) * 100:.1f}% below its peak"
+                how = f"To continue, run: {CLI} resume"
+            else:  # only after capital was lowered below what the open positions cost
+                what = f"the money the bot may use is used up (equity {equity:,.2f} {money})"
+                how = (
+                    "To trade again, raise capital in config.toml, restart the bot and run: "
+                    f"{CLI} resume"
+                )
             self.telegram.send(
-                f"HALTED: equity {equity:,.2f} is {(1 - equity / peak) * 100:.1f}% below its peak. "
-                "No new buys. Open positions keep their stop-loss.\n"
-                f"To continue, run: {CLI} resume"
+                f"HALTED: {what}. No new buys. Open positions keep their stop-loss.\n{how}"
             )
-        return ""
 
     # Reporting ----------------------------------------------------------
 
@@ -371,10 +393,15 @@ class Engine:
         for p in self.store.positions().values():
             price = self.prices.get(p.symbol)
             now = f", now {price:,.6g}" if price else ""
-            lines.append(f"Holding {p.qty:.6g} {p.symbol} from {p.entry:,.6g}{now}, stop {p.stop:,.6g}")
+            stop = f"stop {p.stop:,.6g}"
+            if self.cfg.live and not p.stop_id:  # there it is an order on the exchange
+                stop += " (not confirmed on the exchange)"
+            lines.append(f"Holding {p.qty:.6g} {p.symbol} from {p.entry:,.6g}{now}, {stop}")
         lines += [f"FROZEN {symbol}: {note}" for symbol, note in self.store.pending().items()]
         if self.store.get("halted"):
             lines.append(f"New buys are off: {self.store.get('halted')}")
+        elif self.store.get("loss_day") == self.today():
+            lines.append(f"New buys are off: {DAILY_LOSS}")
         return "\n".join(lines)
 
     def _report(self, symbol: str, error: Exception | None) -> None:
@@ -443,6 +470,8 @@ class Engine:
             self.broker.free()
         except ccxt.OperationFailed as e:
             errors["the account"] = e  # reported like any other outage, and tried again
+            if isinstance(e, ccxt.InvalidNonce):  # usually this PC's clock
+                self._refresh_market()
         except Exception as e:
             self.telegram.send_once(
                 "account",
@@ -462,6 +491,7 @@ class Engine:
             log.warning("Could not compare this PC's clock with the exchange's: %s", e)
             return
         self.clock_check_at = time.monotonic() + CLOCK_CHECK_SECONDS
+        error = error or 0  # an exchange that does not tell its time: nothing to go by
         Engine.clock_ms = error if abs(error) > CLOCK_TOLERANCE_MS else 0
         if Engine.clock_ms:
             seconds = abs(error) / 1000
@@ -484,6 +514,11 @@ class Engine:
     @staticmethod
     def _now_ms() -> int:
         return int(time.time() * 1000) + Engine.clock_ms
+
+    @classmethod
+    def today(cls) -> str:
+        """The date in UTC: the bot's trading days end at 00:00 UTC."""
+        return datetime.fromtimestamp(cls._now_ms() / 1000, timezone.utc).date().isoformat()
 
     @classmethod
     def last_closed(cls, cfg: Config) -> int:

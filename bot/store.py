@@ -76,6 +76,15 @@ class Store:
                 [(k, str(v)) for k, v in values.items()],
             )
 
+    def next_nonce(self, at_least: int) -> int:
+        """A request number that is higher than the last one given out, also if another
+        window asks at the same moment."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            number = max(at_least, int(self.get("nonce", "0")) + 1)
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('nonce', ?)", (str(number),))
+        return number
+
     def raise_peak(self, equity: float) -> None:
         """One statement, so that a "resume" typed at the same moment is not lost."""
         with self.db:

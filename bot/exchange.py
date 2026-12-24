@@ -2,6 +2,7 @@
 
 import logging
 import os
+import sqlite3
 import time
 
 import ccxt
@@ -26,6 +27,9 @@ BUSY = (ccxt.DDoSProtection, ccxt.InvalidNonce, ccxt.OnMaintenance, ccxt.RateLim
 
 # Always charge fees in the quote currency, so the coins bought are the coins held.
 ORDER_PARAMS = {"kraken": {"oflags": "fciq"}}
+
+# A PC clock that differs more than this from the exchange's counts as wrong.
+CLOCK_TOLERANCE_MS = 30_000
 
 # A fee above this share of the trade means it was reported in some other unit.
 MAX_FEE = 0.05
@@ -76,7 +80,48 @@ def connect(cfg: Config, name: str | None = None) -> ccxt.Exchange:
         pace(cost)
 
     client.throttle = throttle
+    if name == "kraken":
+        client.nonce = KrakenNonce(client)
     return client
+
+
+class KrakenNonce:
+    """Kraken takes a request only if its number, the nonce, is higher than the last one
+    it had from the API key. ccxt takes the number from this PC's clock. So a clock that
+    was ahead and is put right locked the key out for as long as it had been ahead, and
+    a clock that is behind locked it out at once. Two things prevent that here."""
+
+    def __init__(self, client: ccxt.Exchange):
+        self.client = client
+        self.ahead: float | None = None  # the exchange's time minus time.monotonic(), in ms
+        self.store: Store | None = None
+
+    def follow(self, exchange_ms: float | None) -> None:
+        """Count by the exchange's clock from now on (None: by this PC's again)."""
+        # Kept as a distance from the steady clock, which does not jump at the moment
+        # Windows puts the PC's clock right.
+        self.ahead = None if exchange_ms is None else exchange_ms - time.monotonic() * 1000
+
+    def __call__(self) -> int:
+        # 1. While this PC's clock is wrong, the number follows the exchange's clock.
+        number = self.client.milliseconds()
+        if self.ahead is not None:
+            number = int(time.monotonic() * 1000 + self.ahead)
+        # 2. The ledger keeps the highest one used, so the next is higher whatever the
+        # clocks say, also in another window and after a restart.
+        if self.store:
+            try:
+                number = self.store.next_nonce(number)
+            except sqlite3.Error as e:  # the order must still go out
+                log.warning("Could not save the request number: %s", e)
+        return number
+
+
+def remember_nonces(client: ccxt.Exchange, store: Store) -> None:
+    """Keep Kraken's request numbers in this ledger. Other exchanges do not need it."""
+    nonce = getattr(client, "nonce", None)
+    if isinstance(nonce, KrakenNonce):
+        nonce.store = store
 
 
 def _refused(error: Exception) -> bool:
@@ -137,13 +182,18 @@ class Market:
         change them now and then, and refuse orders that follow the old ones."""
         self.client.load_markets(True)
 
-    def clock_error(self) -> int:
-        """How many ms this PC's clock is behind the exchange's. Negative if it is ahead."""
+    def clock_error(self) -> int | None:
+        """How many ms this PC's clock is behind the exchange's. Negative if it is ahead.
+        None if the exchange does not tell its time."""
         if not getattr(self.client, "has", {}).get("fetchTime"):
-            return 0
+            return None
         asked = time.time()
         server = self.client.fetch_time()
-        return int(server - (asked + time.time()) / 2 * 1000)
+        error = int(server - (asked + time.time()) / 2 * 1000)
+        nonce = getattr(self.client, "nonce", None)
+        if isinstance(nonce, KrakenNonce):
+            nonce.follow(server if abs(error) > CLOCK_TOLERANCE_MS else None)
+        return error
 
     def price(self, symbol: str) -> float:
         price = self.client.fetch_ticker(symbol).get("last")
@@ -224,6 +274,7 @@ class LiveBroker:
         self.client = client
         self.cfg = cfg
         self.store = store
+        remember_nonces(client, store)
 
     def _submit(self, symbol: str, side: str, qty: float, price: float | None, params: dict) -> str:
         kind = "stop-loss" if params else f"market {side}"

@@ -59,6 +59,7 @@ def run(candles: list[list[float]], cfg: Config) -> Result:
 
     if qty:
         sell(candles[-1][4])
+        drawdown = max(drawdown, 1 - cash / peak)  # that sale's costs count as well
     return Result(cash, drawdown, trades, candles[-1][4] / candles[start][1] - 1, halted_at)
 
 

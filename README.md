@@ -49,13 +49,15 @@ that is being placed at that moment is finished first. If Windows then asks
 - The bot stops Windows from sleeping when idle. A laptop lid, a power cut or
   choosing Sleep yourself still stops it.
 - Leave "Set time automatically" on in Windows. If the PC clock is wrong, the
-  bot goes by the exchange's clock and tells you on Telegram.
+  bot goes by the exchange's clock and tells you on Telegram. Kraken and Binance
+  tell their time. Some other exchanges do not, and `check` says so.
 - Trade records are kept in `data/`, so a restart carries on where it left off.
   Back that folder up if the records matter to you.
 
 ## Commands
 
-Run these in the project folder, each after `.venv\Scripts\python -m bot`:
+Run these in the project folder, each after `.venv\Scripts\python -m bot`. Use a
+second Command Prompt window, so that the bot keeps running in its own:
 
 | Command | What it does |
 | --- | --- |
@@ -106,7 +108,9 @@ and run `resolve BTC/USD --sold-at PRICE`.
 If the connection drops while an order is being sent, the bot cannot know whether
 it went through. It freezes that pair and tells you on Telegram instead of risking
 a double order. A frozen pair may have no stop-loss, so check your exchange soon,
-then run `resolve` and follow its instructions.
+then run `resolve` and follow its instructions. Leave the bot running meanwhile:
+if you still hold the coins, it places a new stop-loss within a minute of your
+answer.
 
 ## Updating
 

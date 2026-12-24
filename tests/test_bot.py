@@ -306,7 +306,7 @@ def test_start_message_values_positions_at_todays_price(rig, monkeypatch):
 def test_no_new_candle_from_the_exchange_is_reported(rig):
     rig.tick()
     rig.messages.clear()
-    stale = [[rig.now - 2 * STEP]] * 600
+    stale = [[rig.now - STEP]] * 600  # the newest candle now, and still the newest later
     rig.market.candles = lambda _s, _n, _now=None: stale
     rig.now += STEP + 5 * 60_000
     rig.engine.tick()
@@ -408,7 +408,7 @@ def test_engine_time_follows_the_exchange_clock(monkeypatch):
 def test_clock_error_is_measured_against_the_exchange(cfg, monkeypatch):
     client = FakeClient()
     market = Market(client, cfg)
-    assert market.clock_error() == 0  # an exchange that cannot tell the time
+    assert market.clock_error() is None  # an exchange that does not tell its time
     client.has = {"fetchTime": True}
     monkeypatch.setattr(exchange_module.time, "time", lambda: 5_000.0)
     client.fetch_time = lambda: 5_000_000 + 90_000

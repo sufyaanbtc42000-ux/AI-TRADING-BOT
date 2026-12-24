@@ -13,8 +13,9 @@ import ccxt
 import requests
 
 from . import backtest, config
-from .engine import CLI, CLOCK_TOLERANCE_MS, DRAWDOWN, SPARE_CANDLES, Engine
-from .exchange import LiveBroker, Market, PaperBroker, connect, free_balance
+from .engine import CLI, DAILY_LOSS, DRAWDOWN, SPARE_CANDLES, Engine
+from .exchange import CLOCK_TOLERANCE_MS, LiveBroker, Market, PaperBroker, connect, free_balance
+from .exchange import remember_nonces
 from .store import Fill, Store
 from .telegram import Telegram
 from .windows import autostart, keep_running
@@ -79,6 +80,15 @@ def single_instance() -> socket.socket:
             raise AlreadyRunning("The bot is already running in another window.") from None
         raise config.ConfigError(f"Cannot use local port {LOCK_PORT}: {e}") from None
     return lock
+
+
+def running() -> bool:
+    """Whether the bot is running right now, in any window."""
+    try:
+        single_instance().close()
+    except AlreadyRunning:
+        return True
+    return False
 
 
 def build(cfg: config.Config, telegram: Telegram | None = None) -> Engine:
@@ -214,6 +224,11 @@ def cmd_check(cfg: config.Config, _args) -> None:
 
     def clock_check() -> str:
         error = market.clock_error()
+        if error is None:
+            return (
+                f"not compared, because {client.id} does not tell its time. "
+                "Keep automatic time on in the Windows settings."
+            )
         if abs(error) > CLOCK_TOLERANCE_MS:
             raise ValueError(
                 f"it is {abs(error) / 1000:.0f} seconds {'slow' if error > 0 else 'fast'}. "
@@ -235,7 +250,11 @@ def cmd_check(cfg: config.Config, _args) -> None:
     def balance_check() -> str:
         # Once the bot has traded, part of its money is in coins: compare with its cash.
         started = (config.ROOT / "data" / "live.db").exists()
-        needed = open_store(cfg).number("cash") if started else cfg.capital
+        needed = cfg.capital
+        if started:
+            store = open_store(cfg)
+            needed = store.number("cash")
+            remember_nonces(client, store)  # as the bot does, which may be running
         free = free_balance(client, cfg.quote)
         if free < needed * 0.999:  # a few cents of rounding are no reason to fail
             raise ValueError(
@@ -330,7 +349,10 @@ def cmd_resume(cfg: config.Config, _args) -> None:
         store.set(halted="", peak="0.0")
     else:
         store.set(halted="")
-    print(f"New buys are on again in {cfg.mode} mode.")
+    if store.get("loss_day") == Engine.today():
+        print(f"Resumed in {cfg.mode} mode, but new buys stay off for today: {DAILY_LOSS}.")
+    else:
+        print(f"New buys are on again in {cfg.mode} mode.")
 
 
 def cmd_resolve(cfg: config.Config, args) -> None:
@@ -357,8 +379,15 @@ def cmd_resolve(cfg: config.Config, args) -> None:
         if not note:
             print(f"If a {symbol} stop order is still open on the exchange, cancel it there.")
     elif pos and args.still_held:
+        bot_runs = running()  # asked first: if that fails, nothing has been changed
         store.set_stop(symbol, None)
-        print("Kept. The bot will place a new stop-loss within a minute.")
+        if bot_runs:
+            print("Kept. The bot will place a new stop-loss within a minute.")
+        else:
+            print(
+                "Kept. The bot is not running, so these coins have NO stop-loss on the\n"
+                "exchange until you start it: it places a new one in its first minute."
+            )
     elif pos:
         print(
             f"The ledger holds {pos.qty:.8g} {symbol}. Cancel any open {symbol} sell or\n"
@@ -390,19 +419,17 @@ def cmd_backtest(cfg: config.Config, args) -> None:
             print(f"{symbol}: not enough history ({len(candles)} candles)")
             continue
         if len(candles) < count * 0.95:
-            print(
-                f"Note: {client.id} returned {len(candles)} of {count} candles. "
-                "Kraken only serves the latest 720; try --exchange bitstamp."
-            )
+            why = "It has no more for this pair, so the test covers the shorter period below."
+            if client.id == "kraken":
+                why = "Kraken only serves the latest 720; try --exchange bitstamp."
+            print(f"Note: {client.id} returned {len(candles)} of {count} candles. {why}")
         print(backtest.report(symbol, candles, cfg) + "\n")
     print("Past results do not predict future results.")
 
 
 def cmd_stopped(_cfg, _args) -> None:
     """For update.bat: files must not change underneath a running bot."""
-    try:
-        single_instance().close()
-    except AlreadyRunning:
+    if running():
         print("The bot is running. Stop it first: press Ctrl+C in its window, then try again.")
         sys.exit(EXIT_RUNNING)
 

@@ -4,8 +4,10 @@ at a time and adding a test wherever the other tests did not notice the change.
 
 import dataclasses
 import math
+import os
 import sqlite3
 import threading
+import time
 
 import ccxt
 import pytest
@@ -15,11 +17,11 @@ from bot import __main__ as cli
 from bot import backtest, config, engine as engine_module, exchange as exchange_module
 from bot import telegram as telegram_module
 from bot.engine import Engine
-from bot.exchange import LiveBroker, Market, PaperBroker, Rejected, Unknown
+from bot.exchange import KrakenNonce, LiveBroker, Market, PaperBroker, Rejected, Unknown
 from bot.store import Fill, Store
 from bot.strategy import Signal, atr, ema, position_size, rsi, signals
 from bot.telegram import Telegram
-from test_bot import STEP, SYM, FakeClient, Rig, kraken_site, resolve, run_check
+from test_bot import STEP, SYM, FakeClient, Rig, Site, kraken_site, offline, resolve, run_check
 
 
 @pytest.fixture
@@ -1757,3 +1759,522 @@ def test_backtest_sells_at_the_stop_and_at_the_open_after_a_gap(cfg, monkeypatch
 
     costly = backtest.run(candles, dataclasses.replace(cfg, costs=config.Costs(fee=0.01, slippage=0.0)))
     assert costly.trades == [pytest.approx(2.0 * 90 * 0.99 - 2.0 * 100 * 1.01)]  # a fee on both sides
+
+
+# What the bot tells its owner must be true ---------------------------------
+
+
+def _held_and_frozen(live):
+    """Bought, but the answer to the stop-loss order was lost."""
+    live.client.fail_create = lambda _side, params: ccxt.RequestTimeout("lost") if params else None
+    live.tick(enter=True)
+    live.client.fail_create = None
+    assert live.pos and SYM in live.store.pending()
+
+
+def test_still_held_does_not_promise_a_stop_loss_while_the_bot_is_stopped(live, monkeypatch, capsys):
+    _held_and_frozen(live)
+    resolve(live, monkeypatch, SYM, still_held=True)
+    said = capsys.readouterr().out
+    assert "NO stop-loss" in said and "within a minute" not in said
+    assert not live.store.pending() and live.pos.stop_id is None
+
+
+def test_still_held_says_that_the_running_bot_places_the_stop_loss(live, monkeypatch, capsys):
+    _held_and_frozen(live)
+    lock = cli.single_instance()  # the bot is running
+    try:
+        resolve(live, monkeypatch, SYM, still_held=True)
+    finally:
+        lock.close()
+    said = capsys.readouterr().out
+    assert "within a minute" in said and "NO stop-loss" not in said
+    live.engine.tick()
+    assert live.pos.stop_id  # and so it does
+
+
+def test_still_held_changes_nothing_if_it_cannot_tell_whether_the_bot_runs(live, monkeypatch):
+    _held_and_frozen(live)
+
+    def port_trouble():
+        raise config.ConfigError("Cannot use local port")
+
+    monkeypatch.setattr(cli, "running", port_trouble)
+    with pytest.raises(config.ConfigError):
+        resolve(live, monkeypatch, SYM, still_held=True)
+    assert SYM in live.store.pending()
+
+
+def test_status_says_when_a_stop_loss_is_not_confirmed_on_the_exchange(live):
+    live.tick(enter=True)
+    assert live.pos.stop_id and "not confirmed" not in live.engine.summary()
+    live.store.set_stop(SYM, None)  # what "resolve --still-held" leaves behind
+    holding = next(line for line in live.engine.summary().splitlines() if line.startswith("Holding"))
+    assert holding.endswith("stop 95 (not confirmed on the exchange)")
+
+
+def test_status_in_paper_mode_does_not_speak_of_orders_on_an_exchange(paper):
+    paper.tick(enter=True)
+    paper.store.set_stop(SYM, None)
+    assert paper.pos and "not confirmed" not in paper.engine.summary()
+
+
+def test_resume_and_status_say_that_the_daily_loss_limit_still_blocks_buys(paper, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "open_store", lambda _cfg: paper.store)
+    paper.engine.tick()
+    assert "New buys are off" not in paper.engine.summary()
+    paper.store.set(cash="960.0")  # 4% down today, and the limit is 3%
+    paper.engine.tick()
+    last = f"New buys are off: {engine_module.DAILY_LOSS}"
+    assert paper.engine.summary().splitlines()[-1] == last
+    cli.cmd_resume(paper.cfg, None)
+    said = capsys.readouterr().out
+    assert said == f"Resumed in paper mode, but new buys stay off for today: {engine_module.DAILY_LOSS}.\n"
+    paper.tick(enter=True)
+    assert paper.pos is None  # and so they do
+    assert paper.messages[-1] == f"Skipped a {SYM} buy signal: {engine_module.DAILY_LOSS}"
+    assert engine_module.DAILY_LOSS.endswith("buying again after 00:00 UTC")
+
+    cli.cmd_pause(paper.cfg, None)  # a pause is the one reason shown while it lasts
+    assert paper.engine.summary().splitlines()[-1] == "New buys are off: paused by you"
+    assert paper.engine.summary().count("New buys are off") == 1
+
+    paper.now += 86_400_000  # the next day, before the bot's first round
+    capsys.readouterr()
+    cli.cmd_resume(paper.cfg, None)
+    assert capsys.readouterr().out == "New buys are on again in paper mode.\n"
+    assert "New buys are off" not in paper.engine.summary()
+
+
+def test_a_fall_during_a_pause_is_reported_and_one_resume_lifts_both(paper, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "open_store", lambda _cfg: paper.store)
+    paper.engine.tick()
+    cli.cmd_pause(paper.cfg, None)
+    paper.store.set(cash="800.0")  # 20% below the peak
+    paper.now += 86_400_000  # the next day, so that only the drawdown limit counts
+    paper.engine.tick()
+    paper.engine.tick()
+    assert len([m for m in paper.messages if m.startswith("HALTED: equity 800.00 is 20.0%")]) == 1
+    assert paper.engine.summary().splitlines()[-1] == f"New buys are off: {engine_module.DRAWDOWN}"
+    cli.cmd_resume(paper.cfg, None)
+    assert "New buys are on again in paper mode." in capsys.readouterr().out
+    paper.messages.clear()
+    paper.tick(enter=True)
+    assert paper.pos and not any("HALTED" in m for m in paper.messages)
+
+
+@pytest.mark.parametrize("cash, shown", [("-3.75", "-3.75"), ("0.0", "0.00")])
+def test_money_that_is_used_up_is_said_in_words(paper, monkeypatch, cash, shown):
+    """Dividing by a peak of zero gave "ZeroDivisionError" in place of the alert."""
+    monkeypatch.setattr(cli, "open_store", lambda _cfg: paper.store)
+    paper.engine.tick()
+    paper.store.set(cash=cash)  # possible after capital was lowered below what a position cost
+    paper.now += 86_400_000
+    for _ in range(2):  # the second time after a "resume", which cannot help here
+        paper.messages.clear()
+        paper.engine.tick()
+        halted = [m for m in paper.messages if m.startswith("HALTED")]
+        assert len(halted) == 1 and f"is used up (equity {shown} USD)" in halted[0]
+        assert "raise capital in config.toml, restart the bot and run:" in halted[0]
+        assert "%" not in halted[0]
+        assert not any(m.startswith("Error") for m in paper.messages)
+        assert paper.store.get("halted") == engine_module.DRAWDOWN
+        cli.cmd_resume(paper.cfg, None)
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="Windows cannot change the time zone for one test")
+def test_the_bots_day_ends_at_midnight_utc_wherever_the_pc_is(monkeypatch):
+    monkeypatch.setattr(Engine, "_now_ms", staticmethod(lambda: 1_700_000_000_000))
+    before = os.environ.get("TZ")
+    os.environ["TZ"] = "NZT-13"  # thirteen hours ahead of UTC: the 15th there already
+    time.tzset()
+    try:
+        assert Engine.today() == "2023-11-14"  # 22:13 UTC
+    finally:
+        os.environ.pop("TZ")
+        if before is not None:
+            os.environ["TZ"] = before
+        time.tzset()
+
+
+def test_the_daily_summary_gives_no_percentage_of_nothing(paper):
+    paper.engine.tick()
+    paper.store.set(day_start="0.0")
+    paper.now += 86_400_000
+    paper.engine.tick()
+    summary = [m for m in paper.messages if m.startswith("Summary since")]
+    assert len(summary) == 1 and summary[0].splitlines()[0].endswith(": +1,000.00 USD")
+    paper.now += 86_400_000
+    paper.engine.tick()
+    assert paper.messages[-1].splitlines()[0].endswith(": +0.00 USD (+0.00%)")
+
+
+def test_backtest_counts_the_cost_of_the_last_sale_in_the_drawdown(cfg, monkeypatch):
+    """A test that ends while holding: the loss shown must not be larger than the drawdown."""
+    _n, candles, costly = _replay(cfg, monkeypatch, 3, buy_after=[0], fee=0.01)
+    result = backtest.run(candles, costly)
+    assert result.final < cfg.capital
+    assert result.max_drawdown == pytest.approx(1 - result.final / cfg.capital)
+
+    n, candles, costly = _replay(cfg, monkeypatch, 4, buy_after=[0], fee=0.01)
+    candles[n + 2] = [(n + 2) * STEP, 100.0, 100.0, 96.0, 97.0, 1.0]  # a dip, deeper than the end
+    result = backtest.run(candles, costly)
+    assert result.max_drawdown == pytest.approx(2 * (1 - result.final / cfg.capital))
+
+
+@pytest.mark.parametrize("exchange", ["kraken", "bitstamp"])
+def test_the_backtest_note_about_missing_history_fits_the_exchange(cfg, monkeypatch, capsys, exchange):
+    client = FakeClient()
+    client.id = exchange
+    monkeypatch.setattr(cli, "connect", lambda _cfg, _name=None: client)
+    n = cfg.strategy.warmup
+    candles = [[i * STEP, 100.0, 101.0, 99.0, 100.0, 1.0] for i in range(n + 10)]
+    monkeypatch.setattr(Market, "candles", lambda _self, _symbol, _count: candles)
+    cli.cmd_backtest(cfg, type("Args", (), {"exchange": exchange, "days": 30, "symbols": None}))
+    out = capsys.readouterr().out
+    assert f"Note: {exchange} returned {n + 10} of {n + 180} candles. " in out
+    assert ("Kraken only serves the latest 720; try --exchange bitstamp." in out) == (exchange == "kraken")
+    assert ("It has no more for this pair" in out) == (exchange != "kraken")
+
+
+# Time, and the risk limits inside one round ----------------------------------
+
+ETH = "ETH/USD"
+
+
+def _no_new_candles(rig, minutes, monkeypatch, sent=None):
+    """One round a minute while the exchange keeps sending the same old candles."""
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: rig.now / 1000)
+    step = rig.cfg.timeframe_ms
+    rig.now += -rig.now % step  # a candle closes at this moment, and never arrives
+    stale = [[rig.now - 2 * step]] * 650 if sent is None else sent
+    rig.market.candles = lambda _s, _n, _now=None: stale
+    for _ in range(minutes):
+        rig.now += 60_000
+        rig.engine.tick()
+    return [m for m in rig.messages if "no new" in m]
+
+
+@pytest.mark.parametrize("timeframe", ["15m", "30m", "1h", "4h", "1d"])
+def test_missing_candles_are_reported_on_every_timeframe(cfg, monkeypatch, timeframe):
+    """Counted from the newest candle due, the delay started again at each quarter of an hour."""
+    rig = Rig(dataclasses.replace(cfg, timeframe=timeframe), False, monkeypatch)
+    late = _no_new_candles(rig, 5 * 60, monkeypatch)
+    assert late and "for 16 minutes" in late[0]
+
+
+def test_the_alert_says_how_long_candles_have_really_been_missing(paper, monkeypatch):
+    late = _no_new_candles(paper, 7 * 60, monkeypatch)
+    assert len(late) == 2 and "for 16 minutes" in late[0]
+    assert "for 376 minutes" in late[1]  # repeated six hours later, on 4h candles
+
+
+def test_an_empty_answer_counts_from_the_first_candle_that_it_left_out(cfg, monkeypatch):
+    rig = Rig(dataclasses.replace(cfg, timeframe="15m"), False, monkeypatch)
+    late = _no_new_candles(rig, 40, monkeypatch, sent=[])
+    assert late and "for 16 minutes" in late[0]
+    step = rig.cfg.timeframe_ms
+    rig.market.candles = lambda _s, n, _now=None: [[rig.now - step - rig.now % step]] * n
+    rig.engine.tick()  # candles come again
+    rig.messages.clear()
+    late = _no_new_candles(rig, 20, monkeypatch, sent=[])  # and stop again
+    assert len(late) == 1 and "for 16 minutes" in late[0]
+
+
+def test_the_alert_after_a_restart_still_says_since_when(paper, monkeypatch):
+    """The exchange stopped while the bot was off: its newest candle says since when."""
+    step = paper.cfg.timeframe_ms
+    paper.now += -paper.now % step
+    old = [[paper.now - 10 * step]] * 650  # eight more candles have closed since the next one was due
+    late = _no_new_candles(paper, 1, monkeypatch, sent=old)
+    assert len(late) == 1 and f"for {8 * 240 + 1} minutes" in late[0]
+
+
+def test_a_candle_that_is_not_due_yet_does_not_hide_a_delay(paper, monkeypatch):
+    """Whatever the exchange sends in place of the candle that is due, the delay is counted."""
+    step = paper.cfg.timeframe_ms
+    ahead = [[paper.now + 5 * step]] * 650
+    late = _no_new_candles(paper, 20, monkeypatch, sent=ahead)
+    assert len(late) == 1 and "for 16 minutes" in late[0]
+
+
+def test_a_refused_timestamp_at_the_account_check_makes_the_bot_reload_too(live):
+    """With no coin held on Binance, nothing else would measure the clock again before midnight."""
+    reloads = []
+    live.market.refresh = lambda: reloads.append(1)
+
+    def refused():
+        raise ccxt.InvalidNonce("binance -1021 Timestamp for this request was 1000ms ahead")
+
+    live.client.fetch_balance = refused
+    live.engine.tick()
+    assert reloads == [1]
+
+    def unreachable():
+        raise ccxt.NetworkError("down")
+
+    live.client.fetch_balance = unreachable  # any other trouble is only tried again
+    live.engine.tick()
+    assert reloads == [1]
+
+
+def test_no_limits_are_worked_out_from_an_old_price_of_a_frozen_pair(cfg, monkeypatch):
+    two = Rig(dataclasses.replace(cfg, symbols=[SYM, ETH]), True, monkeypatch)
+    two.store.open_position(SYM, Fill(1.0, 100.0, 0.4), 95.0)
+    two.store.set_pending(SYM, "market sell 1")
+    two.engine.tick()  # the frozen pair's price is read once ...
+
+    def ticker(symbol):
+        if symbol == SYM:
+            raise ccxt.BadSymbol("EQuery:Unknown asset pair")
+        return {"last": 100.0}
+
+    two.client.fetch_ticker = ticker
+    two.tick(enter=True)  # ... and four hours later it cannot be read any more
+    assert two.engine.no_buys == f"the bot holds {SYM} and cannot get its price"
+    assert ETH not in two.store.positions()
+    assert "now" not in two.engine.summary().splitlines()[2]  # nor is it shown as today's
+
+
+@pytest.mark.parametrize("live_mode", [False, True])
+def test_no_buy_in_the_round_whose_sale_reached_the_drawdown_limit(cfg, monkeypatch, live_mode):
+    two = Rig(dataclasses.replace(cfg, symbols=[SYM, ETH]), live_mode, monkeypatch)
+    asked = {}
+    candles = two.market.candles
+    two.market.candles = lambda s, n, t=None: asked.update(pair=s) or candles(s, n, t)
+    wanted = {SYM: Signal(True, False, 2.0), ETH: Signal(False, False, 2.0)}
+    monkeypatch.setattr(engine_module, "signals", lambda _c, _s: [wanted[asked["pair"]]])
+    two.now += STEP
+    two.engine.tick()  # buys BTC
+    assert SYM in two.store.positions()
+    # Equity stands a hair above the limit, as at the end of a long losing run.
+    two.store.set(peak=repr(two.engine.equity() / 0.85 * 0.9995))
+    wanted.update({SYM: Signal(False, True, 2.0), ETH: Signal(True, False, 2.0)})
+    two.now += STEP
+    two.engine.tick()  # BTC: the trend has ended, and the sale costs a fee. ETH: a buy signal.
+    assert not two.store.positions()
+    assert two.store.get("halted") == engine_module.DRAWDOWN
+    assert two.messages[-1] == f"Skipped a {ETH} buy signal: {engine_module.DRAWDOWN}"
+    assert len([m for m in two.messages if m.startswith("HALTED")]) == 1
+
+
+def test_check_does_not_claim_a_clock_that_it_could_not_compare(cfg, tmp_path, monkeypatch, capsys):
+    client, _site = kraken_site(cfg)
+    client.has["fetchTime"] = False  # as on Bitstamp, and 40 more
+    code, out = run_check(cfg, client, tmp_path, monkeypatch, capsys)
+    assert code == 0 and "matches the exchange" not in out
+    assert "OK    PC clock: not compared, because kraken does not tell its time." in out
+
+
+def test_an_exchange_that_does_not_tell_its_time_leaves_this_pcs_clock_in_charge(paper, monkeypatch):
+    monkeypatch.setattr(Engine, "clock_ms", 99_000)  # left over from an exchange that did
+    paper.market.clock_error = lambda: None
+    paper.engine.tick()
+    assert Engine.clock_ms == 0 and not any("clock" in m for m in paper.messages)
+
+
+# Kraken's request numbers ----------------------------------------------------
+
+
+class Clocks:
+    """The true time, this PC's clock, which may be wrong, and the steady clock."""
+
+    def __init__(self, monkeypatch):
+        self.true, self.pc_ahead = 1_800_000_000.0, 0.0
+        monkeypatch.setattr(time, "time", lambda: self.true + self.pc_ahead)
+        monkeypatch.setattr(time, "time_ns", lambda: round((self.true + self.pc_ahead) * 1000) * 10**6)
+        monkeypatch.setattr(time, "monotonic", lambda: self.true - 1_799_990_000.0)
+
+    @property
+    def ms(self):
+        return round(self.true * 1000)
+
+
+class KrakenKey:
+    """Kraken's servers, as one API key sees them: a private request is refused unless its
+    number is higher than the last one that the key sent. They tell the true time."""
+
+    def __init__(self, clocks):
+        self.clocks, self.last, self.refused, self.numbers = clocks, 0, 0, []
+
+    def serve(self, client, replies=None):
+        true_time = lambda _query: {"error": [], "result": {"unixtime": int(self.clocks.true)}}
+        balance = {"error": [], "result": {"ZUSD": {"balance": "850", "hold_trade": "0"}}}
+        site = Site(client, (replies or {"/0/private/BalanceEx": balance}) | {"/0/public/Time": true_time})
+
+        def request(method, url, data=None, **kwargs):
+            if "/private/" in url:
+                body = data.decode() if isinstance(data, bytes) else data
+                number = int(dict(pair.split("=") for pair in body.split("&"))["nonce"])
+                self.numbers.append(number)
+                if number <= self.last:
+                    self.refused += 1
+                    reply = requests.Response()
+                    reply.status_code, reply.reason = 200, "OK"
+                    reply._content = b'{"error": ["EAPI:Invalid nonce"]}'
+                    return reply
+                self.last = number
+            return site.request(method, url, data=data, **kwargs)
+
+        client.session.request = request
+
+
+def _kraken_window(cfg, monkeypatch, key, replies=None):
+    """What one start of the bot, or one "check", gets from connect(): the real ccxt class."""
+    monkeypatch.setenv("EXCHANGE_API_KEY", "k")
+    monkeypatch.setenv("EXCHANGE_API_SECRET", "c2VjcmV0")
+    client = exchange_module.connect(dataclasses.replace(cfg, mode="live"))
+    client.set_markets(list(offline("kraken", cfg, SYM, {}).markets.values()))
+    client.currencies_by_id = {"ZUSD": {"id": "ZUSD", "code": "USD"}}
+    key.serve(client, replies)
+    return client
+
+
+def test_kraken_numbers_come_from_the_pc_clock_while_it_is_right(cfg, monkeypatch):
+    clocks = Clocks(monkeypatch)
+    client = _kraken_window(cfg, monkeypatch, KrakenKey(clocks))
+    assert isinstance(client.nonce, KrakenNonce) and client.nonce() == clocks.ms
+    for ahead in (20.0, -30.0, 30.0):  # a little off is still right: two windows then count alike
+        clocks.pc_ahead = ahead
+        assert Market(client, cfg).clock_error() == -ahead * 1000
+        assert client.nonce() == clocks.ms + ahead * 1000
+    clocks.pc_ahead = 30.5  # more than half a minute is not
+    Market(client, cfg).clock_error()
+    assert client.nonce() == clocks.ms
+
+
+@pytest.mark.parametrize("ahead", [7200.0, -7200.0])
+def test_kraken_numbers_follow_the_exchange_while_the_pc_clock_is_wrong(cfg, monkeypatch, ahead):
+    clocks = Clocks(monkeypatch)
+    client = _kraken_window(cfg, monkeypatch, KrakenKey(clocks))
+    market = Market(client, cfg)
+    clocks.pc_ahead = ahead
+    assert client.nonce() == clocks.ms + ahead * 1000  # not compared yet
+    assert market.clock_error() == -ahead * 1000
+    assert client.nonce() == clocks.ms
+    clocks.true += 42.0
+    assert client.nonce() == clocks.ms
+    # Windows puts the clock right between two looks at it. Had the number been the PC clock
+    # plus the difference measured, it would now be two hours out, and the key with it.
+    clocks.pc_ahead = 0.0
+    clocks.true += 1.0
+    assert client.nonce() == clocks.ms
+    assert market.clock_error() == 0
+    clocks.pc_ahead = 3.0
+    assert client.nonce() == clocks.ms + 3000  # by the PC clock again
+
+
+def test_only_kraken_gets_these_numbers(cfg, monkeypatch, tmp_path):
+    """Binance signs with the time itself, which must stay the time."""
+    monkeypatch.setenv("EXCHANGE_API_KEY", "k")
+    monkeypatch.setenv("EXCHANGE_API_SECRET", "c2VjcmV0")
+    live_cfg = dataclasses.replace(cfg, mode="live", exchange="binance")
+    client = exchange_module.connect(live_cfg)
+    assert not isinstance(client.nonce, KrakenNonce)
+    store = Store(tmp_path / "live.db", 1000)
+    store.set(nonce=2**62)
+    LiveBroker(client, live_cfg, store)
+    assert abs(client.nonce() - time.time() * 1000) < 60_000
+    assert not isinstance(exchange_module.connect(cfg, "bitstamp").nonce, KrakenNonce)
+
+
+def test_a_fast_clock_that_is_put_right_does_not_lock_the_key_out(cfg, monkeypatch, tmp_path):
+    """Kraken refused the next start, and every "check", for as long as the clock had been ahead."""
+    clocks, live_cfg = Clocks(monkeypatch), dataclasses.replace(cfg, mode="live")
+    key = KrakenKey(clocks)
+    clocks.pc_ahead = 7200.0  # two hours fast, and not noticed yet
+    bot = LiveBroker(_kraken_window(cfg, monkeypatch, key), live_cfg, Store(tmp_path / "live.db", 1000))
+    assert bot.free() == 850 and key.last == clocks.ms + 7_200_000
+    clocks.pc_ahead = 0.0  # the owner turns on automatic time
+    clocks.true += 60.0
+    assert bot.free() == 850  # the bot that is running
+    again = LiveBroker(_kraken_window(cfg, monkeypatch, key), live_cfg, Store(tmp_path / "live.db", 1000))
+    assert again.free() == 850  # a new start with the same ledger
+    assert bot.free() == 850 and again.free() == 850  # two windows, in turn
+    assert key.refused == 0 and key.numbers == sorted(set(key.numbers))
+    clocks.true += 7200.0  # once the time has caught up, the clock gives the numbers again
+    assert again.free() == 850 and key.last == clocks.ms
+
+
+def test_a_slow_clock_at_a_start_does_not_lock_the_key_out(cfg, monkeypatch, tmp_path):
+    clocks, live_cfg = Clocks(monkeypatch), dataclasses.replace(cfg, mode="live")
+    key = KrakenKey(clocks)
+    bot = LiveBroker(_kraken_window(cfg, monkeypatch, key), live_cfg, Store(tmp_path / "live.db", 1000))
+    assert bot.free() == 850
+    clocks.true += 600.0
+    clocks.pc_ahead = -7200.0  # the PC comes up with its clock two hours behind
+    client = _kraken_window(cfg, monkeypatch, key)
+    again = LiveBroker(client, live_cfg, Store(tmp_path / "live.db", 1000))
+    assert again.free() == 850  # by the ledger, even before the clocks are compared
+    Market(client, live_cfg).clock_error()
+    assert again.free() == 850 and key.last == clocks.ms  # and by Kraken's clock after
+    assert key.refused == 0
+
+    fresh = _kraken_window(cfg, monkeypatch, key)  # new records, which know no number yet
+    Market(fresh, live_cfg).clock_error()
+    clocks.true += 1.0
+    assert LiveBroker(fresh, live_cfg, Store(tmp_path / "new.db", 1000)).free() == 850
+    assert key.refused == 0
+
+
+def test_a_ledger_that_cannot_be_written_does_not_hold_a_request_back(cfg, monkeypatch, tmp_path, caplog):
+    clocks, live_cfg = Clocks(monkeypatch), dataclasses.replace(cfg, mode="live")
+    key = KrakenKey(clocks)
+    store = Store(tmp_path / "live.db", 1000)
+    bot = LiveBroker(_kraken_window(cfg, monkeypatch, key), live_cfg, store)
+    store.close()
+    assert bot.free() == 850 and key.last == clocks.ms
+    assert "Could not save the request number" in caplog.text
+
+
+def test_two_windows_never_get_the_same_request_number(tmp_path):
+    path = tmp_path / "live.db"
+    store = Store(path, 1000)
+    assert [store.next_nonce(n) for n in (50, 50, 7, 60)] == [50, 51, 52, 60]
+    writing, done = threading.Event(), threading.Event()
+
+    def other_window():
+        ledger = sqlite3.connect(path)
+        ledger.execute("BEGIN IMMEDIATE")  # in the middle of taking number 61
+        writing.set()
+        done.wait(0.3)
+        ledger.execute("INSERT OR REPLACE INTO meta VALUES ('nonce', '61')")
+        ledger.commit()
+        ledger.close()
+
+    thread = threading.Thread(target=other_window)
+    thread.start()
+    try:
+        assert writing.wait(5)
+        number = store.next_nonce(3)
+    finally:
+        done.set()
+        thread.join()
+    assert number == 62
+    store.close()
+
+
+def test_check_counts_on_from_the_ledger_like_the_bot(cfg, tmp_path, monkeypatch, capsys):
+    """After a fast clock was put right, "check" printed FAIL for the key and every permission."""
+    clocks, live_cfg = Clocks(monkeypatch), dataclasses.replace(cfg, mode="live")
+    key = KrakenKey(clocks)
+    _unused, site = kraken_site(live_cfg)
+    client = _kraken_window(cfg, monkeypatch, key, site.replies)
+    key.last = clocks.ms + 7_200_000  # the bot ran while the clock was two hours fast
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    store = cli.open_store(live_cfg)
+    store.set(nonce=key.last)
+    store.close()
+    code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys, spent=200.0)
+    assert code == 0 and "FAIL" not in out, out
+    assert key.refused == 0 and len(key.numbers) == 5
+
+
+def test_check_before_the_first_run_creates_no_ledger(cfg, tmp_path, monkeypatch, capsys):
+    clocks, live_cfg = Clocks(monkeypatch), dataclasses.replace(cfg, mode="live")
+    key = KrakenKey(clocks)
+    _unused, site = kraken_site(live_cfg)
+    client = _kraken_window(cfg, monkeypatch, key, site.replies)
+    code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys)
+    assert "OK    Reading open orders: allowed" in out and key.refused == 0
+    assert not (tmp_path / "data").exists() and client.nonce.store is None
