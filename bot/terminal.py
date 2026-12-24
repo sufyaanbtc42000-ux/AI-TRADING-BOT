@@ -25,6 +25,7 @@ class Account:
     real: bool  # False for a demo account
     hedging: bool  # several positions per symbol can be open side by side
     trade_allowed: bool  # the "Algo Trading" button is on and the broker allows it
+    connected: bool = True  # MetaTrader has its line to the broker
 
 
 @dataclass(frozen=True)
@@ -93,7 +94,8 @@ class Terminal:
             a.login, a.server, a.currency, a.equity, a.margin_free,
             real=a.trade_mode == self.mt5.ACCOUNT_TRADE_MODE_REAL,
             hedging=a.margin_mode == self.mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
-            trade_allowed=bool(t.connected and t.trade_allowed and a.trade_allowed and a.trade_expert),
+            trade_allowed=bool(t.trade_allowed and a.trade_allowed and a.trade_expert),
+            connected=bool(t.connected),
         )
 
     def symbols(self) -> list[Symbol]:

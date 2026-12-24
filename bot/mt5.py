@@ -8,6 +8,7 @@ candle each style has already acted on."""
 import json
 import logging
 import math
+import os
 import time
 from datetime import datetime, timezone
 
@@ -45,6 +46,8 @@ class Mt5Bot:
         self.offset: int | None = None  # the next Telegram update to read
         self.down_since: float | None = None
         self.account: Account | None = None
+        self.blocked = ""  # why this account may not be traded at all
+        self.movers_tries = 0
 
     # Loop ---------------------------------------------------------------
 
@@ -74,17 +77,20 @@ class Mt5Bot:
     def tick(self) -> None:
         self.listen()
         self.account = account = self.terminal.account()
-        if self.down_since and time.monotonic() - self.down_since >= OUTAGE_SECONDS:
-            self.telegram.send("MetaTrader 5 answers again.")
-        self.down_since = None
-        self.telegram.forget("outage")
-        if not account.trade_allowed:
+        self._same_account(account)
+        if not account.connected:
+            self.telegram.send_once(
+                "offline", "MetaTrader 5 has lost its connection to the broker. "
+                "Open trades keep their stop-loss there."
+            )
+        elif not account.trade_allowed:
             self.telegram.send_once(
                 "algo", 'MetaTrader 5 does not let the bot trade. Turn on the "Algo Trading" '
                 "button in its toolbar. Open trades keep their stop-loss."
             )
         else:
             self.telegram.forget("algo")
+            self.telegram.forget("offline")
         positions = [p for p in self.terminal.positions() if self._style(p)]
         self._report_closed(positions)
         self._limits(account)
@@ -102,6 +108,32 @@ class Mt5Bot:
                 log.warning("%s", e)
                 self.telegram.send_once(f"symbol:{symbol}", f"{symbol}: {str(e)[:300]}", 3600 * 6)
         self._report_closed([p for p in self.terminal.positions() if self._style(p)])
+        # Only a round that got through everything counts as MetaTrader working.
+        if self.down_since and time.monotonic() - self.down_since >= OUTAGE_SECONDS:
+            self.telegram.send("MetaTrader 5 answers again.")
+        self.down_since = None
+        self.telegram.forget("outage")
+
+    def _same_account(self, account: Account) -> None:
+        """MetaTrader may be signed in to another account than last time, or than at the
+        start. Limits and records belong to one account, and real money needs a yes."""
+        name = f"{account.login}@{account.server}"
+        if self.store.get("account") != name:
+            if self.store.get("account"):
+                self.telegram.send(
+                    f"MetaTrader 5 is now signed in to {'REAL' if account.real else 'demo'} account "
+                    f"{account.login} on {account.server}. The risk limits count afresh from here."
+                )
+            self.store.set(account=name, day="", loss_day="", peak="0.0", halted="", tickets="{}")
+        accepted = os.getenv("I_ACCEPT_LIVE_TRADING_RISK", "").strip().lower() == "yes"
+        self.blocked = "" if accepted or not account.real else "real account without your yes"
+        if self.blocked:
+            self.telegram.send_once(
+                "real", "MetaTrader 5 is signed in to a REAL account. No new trades until .env "
+                "contains I_ACCEPT_LIVE_TRADING_RISK=yes and the bot is started again."
+            )
+        else:
+            self.telegram.forget("real")
 
     # Symbols -------------------------------------------------------------
 
@@ -109,7 +141,13 @@ class Mt5Bot:
         """Brokers add their own endings, such as XAUUSD.s or BTCUSD-ECN."""
         offered = [s for s in self.terminal.symbols() if s.tradable]
         for want in [self.m.gold, *self.m.crypto]:
-            fits = [s for s in offered if s.name.upper().startswith(want.upper())]
+            # An ending such as ".s", "-ECN", "+" or "m" is the same product. More letters
+            # or digits, as in XAUUSD247, make another one.
+            fits = [
+                s for s in offered
+                if s.name.upper().startswith(want.upper())
+                and (not (rest := s.name[len(want):]) or not rest[0].isalnum() or (len(rest) == 1 and rest.isalpha()))
+            ]
             if fits:
                 self.names[want] = min(fits, key=lambda s: len(s.name))
         if self.m.gold not in self.names:
@@ -120,7 +158,7 @@ class Mt5Bot:
 
     def _pick_movers(self) -> None:
         """The crypto pairs that moved most, up or down, over the last 24 hours."""
-        moves = {}
+        moves, missing = {}, 0
         for want in self.m.crypto:
             symbol = self.names.get(want)
             if not symbol:
@@ -130,11 +168,15 @@ class Mt5Bot:
                 bars = self.terminal.bars(symbol.name, "1h", 25)
             except Mt5Error as e:
                 log.warning("%s", e)
-                continue
+                bars = []
             if len(bars) >= 25 and bars[0][4] > 0:
                 moves[symbol.name] = bars[-1][4] / bars[0][4] - 1
-        if not moves and self.m.crypto and self.m.movers:
-            return  # nothing to go by: keep the list and look again next round
+            else:
+                missing += 1  # MetaTrader may still be fetching this coin's history
+        self.movers_tries += 1
+        if missing and (not moves or self.movers_tries < 20):
+            return  # not all coins can be ranked yet: keep the list and look again next round
+        self.movers_tries = 0
         best = sorted(moves, key=lambda name: -abs(moves[name]))[: self.m.movers]
         self.movers_at = time.monotonic() + MOVERS_SECONDS
         if best != self.movers:
@@ -151,6 +193,8 @@ class Mt5Bot:
         """Why this style may not open a trade on this symbol now, or an empty string."""
         gold = self.names.get(self.m.gold)
         group = "gold" if gold and gold.name == symbol else "crypto"
+        if self.blocked:
+            return self.blocked
         if self.store.get("halted"):
             return self.store.get("halted")
         if self.store.get("loss_day") == self._today():
@@ -171,7 +215,9 @@ class Mt5Bot:
                 "getUpdates", offset=-1 if first else self.offset, timeout=0,
                 allowed_updates=["message"],
             )
-            updates = reply.get("result") or [] if reply.get("ok") else []
+            if not reply.get("ok"):
+                raise ValueError("refused")
+            updates = reply.get("result") or []
         except Exception as e:  # Telegram must never hold up trading
             log.warning("Could not read Telegram commands (%s)", type(e).__name__)
             return
@@ -183,8 +229,11 @@ class Mt5Bot:
             message = update.get("message") or {}
             if str((message.get("chat") or {}).get("id")) != self.telegram.chat_id:
                 continue
+            text = str(message.get("text") or "")
+            if not text.startswith("/"):
+                continue  # ordinary chat, not a command
             try:
-                self.telegram.send(self.command(str(message.get("text") or "")))
+                self.telegram.send(self.command(text))
             except Exception as e:
                 log.exception("Command failed")
                 self.telegram.send(f"That did not work: {type(e).__name__}: {str(e)[:200]}")
@@ -323,7 +372,7 @@ class Mt5Bot:
         info = self._symbol(symbol)
         for style in STYLES.values():
             mine = [p for p in positions if p.symbol == symbol and self._style(p) is style]
-            if not mine and (info is None or self._allowed(style, symbol)):
+            if not mine and info is None:
                 continue
             self.terminal.watch(symbol)
             bars = self.terminal.bars(symbol, style.timeframe, BARS)
@@ -335,12 +384,16 @@ class Mt5Bot:
                 if why:
                     self._close(pos, info, why)
             key = f"seen:{style.name}:{symbol}"
-            if mine or self._allowed(style, symbol) or self.store.get(key) == str(bars[-1][0]):
+            if self.store.get(key) == str(bars[-1][0]):
+                continue
+            # Marked before anything is sent, so one candle can never lead to two orders.
+            # Also while a trade is open or a switch is off: only a candle that finishes
+            # after that has ended can start the next trade.
+            self.store.set(**{key: str(bars[-1][0])})
+            if mine or self._allowed(style, symbol):
                 continue
             plan = setup(style, bars)
-            # Marked before anything is sent: one candle can never lead to two orders.
-            self.store.set(**{key: str(bars[-1][0])})
-            if plan and account.trade_allowed:
+            if plan and account.trade_allowed and account.connected:
                 everything = self.terminal.positions()  # with what this round has opened
                 if not account.hedging and any(p.symbol == symbol for p in everything):
                     log.info("%s %s: skipped, this account holds one position per symbol", style.name, symbol)
@@ -356,13 +409,13 @@ class Mt5Bot:
         symbol, tag = info.name, f"{style.name} {info.name}"
         bid, ask = self.terminal.tick(symbol)
         price = ask if plan.side > 0 else bid
-        if (price - close) * plan.side > plan.stop * LATE_ENTRY:
-            log.info("%s: skipped, the price has already run too far", tag)
+        if abs(price - close) > plan.stop * LATE_ENTRY:
+            log.info("%s: skipped, the price is no longer where the signal was", tag)
             return
         if ask - bid > plan.stop * self.m.max_spread:
             log.info("%s: skipped, the spread is too wide", tag)
             return
-        if plan.stop < (info.stops_level + 1) * info.point:
+        if plan.stop - (ask - bid) < (info.stops_level + 1) * info.point:
             log.info("%s: skipped, the stop would be nearer than the broker allows", tag)
             return
         sl = round(price - plan.side * plan.stop, info.digits)

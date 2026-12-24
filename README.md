@@ -128,6 +128,8 @@ lose money faster than with the spot bot. **Use a demo account first.**
 
 On a demo account it trades at once. On a real account it refuses to start until
 `.env` contains `I_ACCEPT_LIVE_TRADING_RISK=yes`.
+If you sign MetaTrader 5 in to another account while the bot runs, it tells you,
+counts its limits afresh, and opens nothing on a real account without that line.
 
 ### Three styles on one account
 
