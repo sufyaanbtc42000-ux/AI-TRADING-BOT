@@ -176,7 +176,9 @@ def cmd_run(cfg: config.Config, _args) -> None:
         leaving = True
         goodbye = "Bot stopped by you"
         try:
-            loose = engine.unprotected() if engine else []
+            # Also if it was still trying to start: the ledger knows what is held.
+            engine = engine or build(cfg, telegram)
+            loose = engine.unprotected()
         except Exception:
             loose = []
         if loose:

@@ -956,6 +956,49 @@ def test_ctrl_c_while_the_bot_is_still_starting_stops_it(cfg, monkeypatch):
     assert sent == ["Bot stopped by you"] and len(tries) == 1
 
 
+def _stopped_while_connecting(rig, monkeypatch):
+    """The real cmd_run, start and build. The exchange cannot be reached, and Ctrl+C is
+    pressed in the wait before the second try. Returns the bot's last words on Telegram."""
+    sent = []
+
+    def unreachable(reload=False):
+        raise ccxt.NetworkError("kraken GET https://api.kraken.com/0/public/Assets")
+
+    monkeypatch.setattr(rig.client, "load_markets", unreachable, raising=False)
+    monkeypatch.setattr(cli, "connect", lambda _cfg, _name=None: rig.client)
+    monkeypatch.setattr(cli, "open_store", lambda _cfg: rig.store)
+    monkeypatch.setattr(rig.store, "close", lambda: None)
+    monkeypatch.setattr(cli, "setup_logging", lambda: None)
+    monkeypatch.setattr(cli, "keep_running", lambda: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: _press_ctrl_c())
+    monkeypatch.setattr(Telegram, "send", lambda _self, text: sent.append(text))
+    cli.cmd_run(rig.cfg, None)
+    return sent
+
+
+def test_stopping_while_still_connecting_names_a_coin_without_a_stop_loss(live, monkeypatch):
+    """Such as after a power cut between a buy and its stop-loss, with no internet since."""
+    live.store.open_position(SYM, Fill(2.0, 200.0, 0.8), 95.0)
+    assert _stopped_while_connecting(live, monkeypatch) == [
+        "Bot stopped by you\nACTION NEEDED: BTC/USD may have no stop-loss on the exchange "
+        "right now. Start the bot again soon, or check your orders there."
+    ]
+
+
+def test_stopping_while_still_connecting_is_calm_about_a_protected_coin(live, monkeypatch):
+    live.tick(enter=True)
+    assert live.pos.stop_id
+    assert _stopped_while_connecting(live, monkeypatch) == ["Bot stopped by you"]
+
+
+def test_stopping_while_still_connecting_says_goodbye_even_if_the_ledger_cannot_be_read(
+    live, monkeypatch
+):
+    live.store.open_position(SYM, Fill(2.0, 200.0, 0.8), 95.0)
+    monkeypatch.setattr(live.store, "positions", lambda: 1 / 0)
+    assert _stopped_while_connecting(live, monkeypatch) == ["Bot stopped by you"]
+
+
 def _supervised(monkeypatch, runs, clock=None):
     """cmd_run around a pretend bot. Each of `runs` is (seconds it runs, how it ends)."""
     events = []
@@ -1637,6 +1680,10 @@ def test_backtest_measures_drawdown_from_the_highest_point(cfg, monkeypatch):
     candles[n + 2] = [(n + 2) * STEP, 100.0, 151.0, 99.0, 150.0, 1.0]  # 1000 becomes 1100
     candles[n + 3] = [(n + 3) * STEP, 150.0, 151.0, 99.0, 100.0, 1.0]  # and 1000 again
     assert backtest.run(candles, free).max_drawdown == pytest.approx(100 / 1100)
+    # Also if the test ends at a new high: the fall on the way there still counts.
+    candles.append([(n + 4) * STEP, 100.0, 201.0, 99.0, 200.0, 1.0])  # and 1200 at the end
+    result = backtest.run(candles, free)
+    assert result.final == pytest.approx(1200) and result.max_drawdown == pytest.approx(100 / 1100)
 
 
 def test_backtest_buys_nothing_more_on_a_day_that_lost_too_much(cfg, monkeypatch):
