@@ -375,8 +375,28 @@ def test_a_wrong_pc_clock_is_reported_and_the_exchange_clock_is_used(rig, monkey
     assert Engine.clock_ms == -2 * 3600_000
     assert any("clock is 120 minutes fast" in m for m in rig.messages)
     rig.market.clock_error = lambda: 400  # corrected: small differences are ignored
-    rig.engine._refresh_market()
+    rig.engine.tick()  # the very next round, not a day later
     assert Engine.clock_ms == 0
+
+
+def test_a_clock_that_goes_wrong_while_the_bot_runs_is_noticed_within_the_hour(rig, monkeypatch):
+    monkeypatch.setattr(Engine, "clock_ms", 0)
+    clock = [0.0]
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock[0])
+    looks = []
+
+    def clock_error():
+        looks.append(clock[0])
+        return 0 if clock[0] < 1800 else 3_600_000  # an hour slow from the 30th minute on
+
+    rig.market.clock_error = clock_error
+    for _ in range(61):
+        rig.engine.tick()
+        clock[0] += 60
+    assert looks == [0.0, 3600.0]  # not on every round while the clock is right
+    assert Engine.clock_ms == 3_600_000 and any("60 minutes slow" in m for m in rig.messages)
+    rig.engine.tick()
+    assert len(looks) == 3  # and on every round while it is wrong
 
 
 def test_engine_time_follows_the_exchange_clock(monkeypatch):
@@ -395,14 +415,18 @@ def test_clock_error_is_measured_against_the_exchange(cfg, monkeypatch):
     assert market.clock_error() == 90_000
 
 
-def test_a_clock_set_back_does_not_stall_requests(cfg):
-    client = FakeClient()
-    client.lastRestRequestTimestamp = (time.time() + 3600) * 1000  # stamped before the change
-    Market(client, cfg).forget_pacing()
-    assert client.lastRestRequestTimestamp == 0
-    client.lastRestRequestTimestamp = recent = (time.time() - 1) * 1000
-    Market(client, cfg).forget_pacing()
-    assert client.lastRestRequestTimestamp == recent
+def test_a_clock_set_back_does_not_stall_requests(cfg, monkeypatch):
+    client = exchange_module.connect(cfg)
+    waits = []
+    monkeypatch.setattr(time, "sleep", waits.append)
+    # The last request was stamped an hour ahead: the PC clock has been set back since.
+    client.lastRestRequestTimestamp = client.milliseconds() + 3_600_000
+    client.throttle()
+    assert waits and max(waits) <= client.rateLimit / 1000
+    waits.clear()
+    client.lastRestRequestTimestamp = client.milliseconds() - 60_000  # the usual case
+    client.throttle()
+    assert not waits
 
 
 def test_one_bad_minute_does_not_end_the_bot(rig, monkeypatch):
@@ -648,6 +672,69 @@ def test_a_power_cut_while_buying_does_not_lead_to_a_second_buy(live):
     live.store.clear_pending(SYM)  # even if the freeze were lifted without "resolve"
     restarted.tick()
     assert live.pos is None and len(live.client.sent) == 1
+
+
+def test_a_buy_goes_by_the_rules_the_exchange_has_today(rig):
+    reloads = []
+    rig.market.refresh = lambda: reloads.append(1)
+    rig.tick()
+    rig.tick()  # past midnight, when the rules are reloaded anyway
+    reloads.clear()
+    rig.tick()
+    assert not reloads  # not on every round
+    rig.tick(enter=True)
+    assert rig.pos and len(reloads) == 1
+
+
+def test_a_buy_waits_if_the_rules_cannot_be_read(rig):
+    def unreachable():
+        raise ccxt.NetworkError("no route")
+
+    rig.market.refresh = unreachable
+    rig.tick(enter=True)
+    assert not rig.pos and not rig.client.sent
+    rig.market.refresh = lambda: None
+    rig.engine.tick()  # the same candle, a minute later
+    assert rig.pos
+
+
+def test_selling_now_is_said_once_while_the_sale_cannot_go_out(live):
+    live.tick(enter=True)
+    live.store.set_stop(SYM, None)  # the stop is gone, and the price is already below it
+    live.client.last = 90.0
+
+    def busy(_side, params):
+        if params:
+            return ccxt.InvalidOrder("Stop price would trigger immediately")
+        return ccxt.DDoSProtection("slow down")
+
+    live.client.fail_create = busy
+    live.messages.clear()
+    for _ in range(10):
+        live.engine.tick()
+    assert sum("selling now" in m for m in live.messages) == 1
+    live.client.fail_create = lambda _side, params: ccxt.InvalidOrder("too late") if params else None
+    live.engine.tick()  # the exchange takes the sale
+    assert not live.pos and any(m.startswith("SELL") for m in live.messages)
+    live.tick(enter=True)  # bought again, and again no stop-loss is possible
+    assert sum("selling now" in m for m in live.messages) == 2  # a new case is said again
+
+
+def test_a_refused_stop_is_tried_again_by_the_new_rules(live):
+    rules = {"old": True}
+    live.market.refresh = lambda: rules.update(old=False)
+
+    def refuse_by_old_rules(_side, params):
+        if params and rules["old"]:
+            return ccxt.InvalidOrder("EOrder:Invalid price:BTC/USD price can only be specified up to 0 decimals")
+
+    live.tick(enter=True)
+    rules["old"] = True  # the exchange changes its rules while the bot holds the coin
+    live.store.set_stop(SYM, None)
+    live.client.fail_create = refuse_by_old_rules
+    live.engine.tick()
+    assert live.pos and live.pos.stop_id  # kept, with a stop-loss, and not sold
+    assert not any("SELL" in m for m in live.messages)
 
 
 def test_a_pair_that_freezes_again_right_after_resolve_is_announced_again(live, monkeypatch):
@@ -924,8 +1011,10 @@ def test_check_tries_every_kraken_permission_and_places_no_order(cfg, tmp_path, 
     code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys, spent=200.0)
     assert code == 0 and "FAIL" not in out, out
     assert "OK    API key: 850.00 USD free" in out
-    for name in ("Reading open orders", "Reading closed orders", "Placing orders"):
+    for name in ("Reading open orders", "Reading closed orders", "Placing orders", "Cancelling orders"):
         assert f"OK    {name}: allowed" in out
+    cancels = [body for path, body in site.asked if path == "/0/private/CancelOrder"]
+    assert len(cancels) == 1 and "txid=OAAAAA-AAAAA-AAAAAA" in cancels[0]  # no such order
     orders = [body for path, body in site.asked if path == "/0/private/AddOrder"]
     assert len(orders) == 1
     # Kraken only checks it ("validate"), and at half the price it could not fill anyway.
@@ -947,6 +1036,40 @@ def test_check_names_the_kraken_permission_that_is_missing(cfg, tmp_path, monkey
     assert "FAIL  API key: 850.00 USD free in the account, but the bot counts on 1000.00" in out
 
 
+def test_check_notices_a_key_that_may_not_cancel_orders(cfg, tmp_path, monkeypatch, capsys):
+    live_cfg = dataclasses.replace(cfg, mode="live")
+    denied = {"error": ["EGeneral:Permission denied"]}
+    client, _site = kraken_site(live_cfg, **{"/0/private/CancelOrder": denied})
+    code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys, spent=200.0)
+    assert code == 1 and "OK    Placing orders: allowed" in out
+    assert "FAIL  Cancelling orders: the API key may not do this" in out
+    # With the permission, Kraken answers that it knows no such order.
+    unknown = {"error": ["EOrder:Unknown order"]}
+    client, _site = kraken_site(live_cfg, **{"/0/private/CancelOrder": unknown})
+    code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys)
+    assert "OK    Cancelling orders: allowed" in out
+
+
+def test_a_key_that_may_not_cancel_is_named_when_the_bot_wants_to_sell(live):
+    live.tick(enter=True)
+
+    def denied(_oid, _symbol):
+        raise ccxt.PermissionDenied('kraken {"error":["EGeneral:Permission denied"]}')
+
+    live.client.cancel_order = denied
+    live.tick(exit=True)
+    assert live.pos and live.pos.stop_id  # still held, and its stop-loss still rests
+    assert any("PermissionDenied" in m and "Permission denied" in m for m in live.messages)
+
+
+def test_check_does_not_fail_over_a_few_cents(cfg, tmp_path, monkeypatch, capsys):
+    live_cfg = dataclasses.replace(cfg, mode="live")
+    nearly = {"error": [], "result": {"ZUSD": {"balance": "999.60", "hold_trade": "0"}}}
+    client, _site = kraken_site(live_cfg, **{"/0/private/BalanceEx": nearly})
+    code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys)
+    assert code == 0 and "OK    API key: 999.60 USD free" in out, out
+
+
 def test_check_notices_a_wrong_pc_clock(cfg, tmp_path, monkeypatch, capsys):
     two_hours_ago = lambda query: {"error": [], "result": {"unixtime": int(time.time()) - 7200}}
     client, _site = kraken_site(cfg, **{"/0/public/Time": two_hours_ago})
@@ -960,7 +1083,8 @@ def test_check_says_so_if_kraken_ever_placed_the_trial_order(cfg, tmp_path, monk
     client, site = kraken_site(live_cfg, **{"/0/private/AddOrder": placed})
     code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys, spent=200.0)
     assert code == 1 and "FAIL  Placing orders: Kraken placed test order OAAAAA-BBBBB-CCCCCC" in out
-    assert ("/0/private/CancelOrder", ) == tuple(p for p, _b in site.asked if "Cancel" in p)
+    cancelled = [body for path, body in site.asked if path == "/0/private/CancelOrder"]
+    assert any("txid=OAAAAA-BBBBB-CCCCCC" in body for body in cancelled)
 
 
 @pytest.mark.parametrize("key,expected", [
@@ -1026,8 +1150,12 @@ def test_impossible_fee_is_replaced_by_an_estimate(live):
 def test_an_unexpected_error_is_reported_once_and_the_bot_starts_again(cfg, monkeypatch):
     starts, sent, closed = [], [], []
 
+    def close(_self):
+        closed.append(1)
+        raise sqlite3.OperationalError("disk I/O error")  # even this must not end the bot
+
     class Flaky:
-        store = type("Ledger", (), {"close": lambda _self: closed.append(1)})()
+        store = type("Ledger", (), {"close": close})()
 
         def run(self):
             starts.append(1)
@@ -1050,13 +1178,70 @@ def test_an_unexpected_error_is_reported_once_and_the_bot_starts_again(cfg, monk
     cli.single_instance().close()  # the lock was given back
 
 
+def test_ctrl_c_waits_for_the_round_in_progress(live, monkeypatch, capfd):
+    engine = live.engine
+    with pytest.raises(KeyboardInterrupt):
+        engine.ctrl_c()  # nothing in progress: stops at once
+    rounds = []
+
+    def tick():
+        rounds.append("began")
+        engine.ctrl_c()  # pressed while an order is on its way
+        rounds.append("finished")
+
+    monkeypatch.setattr(engine, "tick", tick)
+    monkeypatch.setattr(engine_module.time, "sleep", lambda _s: pytest.fail("kept running"))
+    with pytest.raises(KeyboardInterrupt):
+        engine.run()
+    assert rounds == ["began", "finished"]
+    assert "Stopping when this step is done" in capfd.readouterr().out
+
+
+def test_a_second_ctrl_c_stops_at_once(live):
+    live.engine.working = True
+    live.engine.ctrl_c()
+    with pytest.raises(KeyboardInterrupt):
+        live.engine.ctrl_c()
+
+
+def test_stopping_says_which_coins_may_have_no_stop_loss(cfg, monkeypatch):
+    live_rig = Rig(cfg, True, monkeypatch)
+    assert live_rig.engine.unprotected() == []
+    live_rig.client.fail_create = lambda _side, params: ccxt.RequestTimeout("lost") if params else None
+    live_rig.tick(enter=True)  # bought, and the stop-loss order got no answer
+    assert live_rig.engine.unprotected() == [SYM]
+    paper = Rig(cfg, False, monkeypatch)
+    paper.tick(enter=True)
+    paper.store.set_stop(SYM, None)
+    assert paper.engine.unprotected() == []  # nothing rests on an exchange in paper mode
+
+    sent = []
+
+    class Stopped:
+        store = live_rig.store
+        unprotected = live_rig.engine.unprotected
+
+        def run(self):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(live_rig.store, "close", lambda: None)
+    monkeypatch.setattr(cli, "setup_logging", lambda: None)
+    monkeypatch.setattr(cli, "keep_running", lambda: None)
+    monkeypatch.setattr(cli, "start", lambda _cfg, _telegram: Stopped())
+    monkeypatch.setattr(Telegram, "send", lambda _self, text: sent.append(text))
+    before = cli.signal.getsignal(cli.signal.SIGINT)
+    cli.cmd_run(live_rig.cfg, None)
+    assert len(sent) == 1 and sent[0].startswith("Bot stopped by you\nACTION NEEDED: BTC/USD may")
+    assert cli.signal.getsignal(cli.signal.SIGINT) is before  # Ctrl+C is as it was
+
+
 def test_a_second_copy_is_refused_and_update_waits_for_the_bot_to_stop(capsys):
     lock = cli.single_instance()
     with pytest.raises(cli.AlreadyRunning):
         cli.single_instance()
     with pytest.raises(SystemExit) as stop:
         cli.cmd_stopped(None, None)
-    assert stop.value.code == 1 and "The bot is running" in capsys.readouterr().out
+    assert stop.value.code == 3 and "The bot is running" in capsys.readouterr().out
     lock.close()
     cli.cmd_stopped(None, None)  # nothing running now: no complaint
 
@@ -1071,6 +1256,52 @@ def test_bad_settings_end_the_bot_instead_of_restarting_it(cfg, monkeypatch):
     with pytest.raises(config.ConfigError):
         cli.cmd_run(cfg, None)
     cli.single_instance().close()
+
+
+def test_a_stop_for_bad_settings_is_told_on_telegram_even_if_the_internet_comes_late(
+    monkeypatch, capsys
+):
+    def refuse():
+        raise config.ConfigError("symbols is empty")
+
+    answers = [requests.ConnectionError("offline"), requests.ConnectionError("offline"), {"ok": True}]
+    sent, waits = [], []
+
+    def call(_self, _method, **params):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        sent.append(params["text"])
+        return answer
+
+    clock = [0.0]
+
+    def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(cli.sys, "argv", ["bot", "run"])
+    monkeypatch.setattr(config, "load", refuse)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setattr(Telegram, "call", call)
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    with pytest.raises(SystemExit) as stop:
+        cli.main()
+    assert stop.value.code == 2 and waits == [30, 30]
+    assert sent == ["Bot stopped and will not restart by itself: symbols is empty"]
+    assert "Error: symbols is empty" in capsys.readouterr().out
+
+
+def test_an_env_file_saved_in_the_wrong_encoding_is_explained(tmp_path, monkeypatch):
+    import dotenv
+
+    (tmp_path / ".env").write_text("TELEGRAM_BOT_TOKEN=abc\n", encoding="utf-16")
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(config, "load_dotenv", dotenv.load_dotenv)
+    with pytest.raises(config.ConfigError, match="Could not read .env"):
+        config.load()
 
 
 def test_the_bot_starts_even_if_the_log_file_cannot_be_written(tmp_path, monkeypatch, capsys):
@@ -1218,6 +1449,30 @@ def test_telegram_answering_nonsense_is_treated_as_unreachable(monkeypatch):
         telegram.send("hello")
         telegram.flush()
         assert telegram.outbox and telegram.retry_at > 0
+
+
+@pytest.mark.parametrize("fault", [
+    {"ok": False, "error_code": 500, "description": "Internal Server Error"},
+    {"ok": False, "error_code": 429, "description": "Too Many Requests: retry after 7",
+     "parameters": {"retry_after": 7}},
+])
+def test_a_telegram_fault_does_not_cost_a_message(fault, monkeypatch):
+    telegram = Telegram("T", "1")
+    answers = [fault] * 20 + [{"ok": True}]
+    delivered = []
+
+    def call(_method, **params):
+        answer = answers.pop(0)
+        if answer.get("ok"):
+            delivered.append(params["text"])
+        return answer
+
+    monkeypatch.setattr(telegram, "call", call)
+    telegram.send("ACTION NEEDED: BTC/USD is frozen")
+    for _ in range(21):
+        telegram.retry_at = 0
+        telegram.flush()
+    assert delivered == ["ACTION NEEDED: BTC/USD is frozen"] and not telegram.outbox
 
 
 def test_forget_also_covers_keys_below_it():

@@ -78,7 +78,12 @@ def _read(path: Path) -> dict:
 def load(path: Path | None = None) -> Config:
     """Settings from config.toml. Anything it leaves out comes from config.default.toml."""
     path = path or ROOT / "config.toml"
-    load_dotenv(ROOT / ".env", encoding="utf-8-sig")
+    try:
+        load_dotenv(ROOT / ".env", encoding="utf-8-sig")
+    except (OSError, ValueError) as e:
+        raise ConfigError(
+            "Could not read .env. In Notepad, save it again with the encoding UTF-8."
+        ) from e
     try:
         raw = _read(ROOT / "config.default.toml")
         if path.exists():

@@ -81,6 +81,8 @@ class SimExchange:
     # ccxt interface
 
     def load_markets(self, reload=False):
+        if reload:
+            self._before()
         return self.markets
 
     def market(self, _symbol):

@@ -55,6 +55,7 @@ class Telegram:
             try:
                 reply = self.call("sendMessage", chat_id=self.chat_id, text=self.outbox[0])
                 ok, why = reply.get("ok"), reply.get("description")
+                code = int(reply.get("error_code") or 0)
                 wait = float((reply.get("parameters") or {}).get("retry_after") or 60)
             except Exception as e:  # whatever it is, it must not reach the trading loop
                 # The exception text contains the URL, and so the token. Log only its type.
@@ -66,10 +67,13 @@ class Telegram:
                 self.refusals = 0
                 continue
             log.warning("Telegram refused a message: %s", why)
-            self.refusals += 1
-            if self.refusals >= MAX_REFUSALS:  # do not let one bad message block the rest
-                self.outbox.popleft()
-                self.refusals = 0
+            # "Too many requests" (429) and Telegram's own faults (500 and up) say nothing
+            # about the message: it is kept, and sent when Telegram works again.
+            if code != 429 and code < 500:
+                self.refusals += 1
+                if self.refusals >= MAX_REFUSALS:  # do not let one bad message block the rest
+                    self.outbox.popleft()
+                    self.refusals = 0
             self.retry_at = time.monotonic() + wait
             return
 

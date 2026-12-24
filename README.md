@@ -37,7 +37,8 @@ several weeks, and only ever fund it with money you can afford to lose.
    start.bat
    ```
 
-`start.bat` restarts the bot if it crashes. Press Ctrl+C to stop it.
+`start.bat` restarts the bot if it crashes. Press Ctrl+C to stop it. An order
+that is being placed at that moment is finished first.
 
 ### Running 24/7
 

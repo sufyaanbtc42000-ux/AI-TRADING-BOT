@@ -1,6 +1,7 @@
 """The trading loop."""
 
 import logging
+import os
 import time
 from datetime import datetime, timezone
 
@@ -17,6 +18,7 @@ SPARE_CANDLES = 50  # so that a few missing candles do not stop trading
 OUTAGE_SECONDS = 300
 LATE_CANDLE_SECONDS = 900
 ACCOUNT_CHECK_SECONDS = 3600
+CLOCK_CHECK_SECONDS = 3600
 CLOCK_TOLERANCE_MS = 30_000
 STOP_ATTEMPTS = 3
 DRAWDOWN = "maximum drawdown reached"
@@ -36,8 +38,10 @@ class Engine:
         self.outage_since: float | None = None
         self.no_buys = "the risk limits have not been checked yet"
         self.no_buys_since: float | None = None
-        self.clock_checked = False
+        self.clock_check_at = 0.0
         self.account_check_at = 0.0
+        self.working = False  # in the middle of a round
+        self.stop_asked = False
 
     # Loop ---------------------------------------------------------------
 
@@ -49,17 +53,39 @@ class Engine:
         )
         while True:
             started = time.monotonic()
+            self.working = True
             try:
                 self.tick()
                 self.telegram.forget("error:Main loop")
             except Exception as e:  # a bad minute must not end the bot
                 self._problem("Main loop", e)
+            self.working = False
+            if self.stop_asked:  # Ctrl+C was pressed during that round
+                raise KeyboardInterrupt
             self.telegram.flush()
             time.sleep(max(1.0, self.cfg.poll_seconds - (time.monotonic() - started)))
 
+    def ctrl_c(self, *_signal) -> None:
+        """Ctrl+C in the middle of a round waits for its end, so that no order is left
+        half done. A second Ctrl+C stops at once."""
+        if not self.working or self.stop_asked:
+            raise KeyboardInterrupt
+        self.stop_asked = True
+        try:  # not print(): this can run in the middle of another print
+            os.write(1, b"Stopping when this step is done. Press Ctrl+C again to stop at once.\r\n")
+        except OSError:
+            pass
+
+    def unprotected(self) -> list[str]:
+        """Pairs that may have no stop-loss on the exchange right now."""
+        if not self.cfg.live:
+            return []
+        bare = [p.symbol for p in self.store.positions().values() if not p.stop_id]
+        return list(dict.fromkeys([*bare, *self.store.pending()]))
+
     def tick(self) -> None:
-        self.market.forget_pacing()
-        if not self.clock_checked:
+        # Every round while the clock is off, so that the offset goes as soon as it is set right.
+        if Engine.clock_ms or time.monotonic() >= self.clock_check_at:
             self._check_clock()
         # Also manage anything still held after its symbol left the config.
         symbols = list(dict.fromkeys([*self.store.positions(), *self.cfg.symbols]))
@@ -169,6 +195,7 @@ class Engine:
         if blocked:
             self.telegram.send(f"Skipped a {symbol} buy signal: {blocked}")
             return
+        self.market.refresh()  # buy by today's rounding rules
         stop = price - self.cfg.strategy.atr_stop * atr
         qty = position_size(
             self.equity(), self.store.number("cash"), price, stop, self.cfg.costs.fee, self.cfg.risk
@@ -208,6 +235,8 @@ class Engine:
         for attempt in range(STOP_ATTEMPTS):
             if attempt:
                 time.sleep(2)  # the coins just bought may not have settled yet
+            if attempt == 1:
+                self._refresh_market()  # or the exchange has changed its rounding rules
             try:
                 self.store.set_stop(pos.symbol, self.broker.place_stop(pos))
                 return self.store.positions()[pos.symbol]
@@ -215,7 +244,9 @@ class Engine:
                 reason = str(e)
                 log.warning("%s", reason)
         # Never hold a position without a stop.
-        self.telegram.send(f"{pos.symbol} stop-loss was refused, selling now: {reason}")
+        self.telegram.send_once(
+            f"nostop:{pos.symbol}", f"{pos.symbol} stop-loss was refused, selling now: {reason}"
+        )
         self._sell(pos, price, "no stop-loss possible")
         return None
 
@@ -351,6 +382,7 @@ class Engine:
             self._problem(symbol, error)
         else:  # so that the same trouble is reported at once if it comes back
             self.telegram.forget(f"error:{symbol}")
+            self.telegram.forget(f"nostop:{symbol}")
 
     def _track_outage(self, errors: dict[str, Exception]) -> None:
         """Say so if the exchange cannot be used for a while, and when it is back."""
@@ -417,7 +449,7 @@ class Engine:
         except Exception as e:
             log.warning("Could not compare this PC's clock with the exchange's: %s", e)
             return
-        self.clock_checked = True
+        self.clock_check_at = time.monotonic() + CLOCK_CHECK_SECONDS
         Engine.clock_ms = error if abs(error) > CLOCK_TOLERANCE_MS else 0
         if Engine.clock_ms:
             seconds = abs(error) / 1000

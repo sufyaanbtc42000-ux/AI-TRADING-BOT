@@ -3,6 +3,7 @@ import dataclasses
 import errno
 import logging
 import logging.handlers
+import signal
 import socket
 import sys
 import time
@@ -20,6 +21,7 @@ from .windows import keep_running
 log = logging.getLogger("bot")
 LOCK_PORT = 47653
 EXIT_CONFIG = 2  # start.bat does not restart after this
+EXIT_RUNNING = 3  # for update.bat
 
 
 def setup_logging() -> None:
@@ -113,6 +115,18 @@ def cmd_run(cfg: config.Config, _args) -> None:
     if not telegram.configured:
         log.warning("Telegram is not set up in .env: alerts only go to this window and the log")
     crashes = 0
+    engine = None
+    goodbye = "Bot stopped by you"
+
+    def on_ctrl_c(*_signal) -> None:
+        if not engine:
+            raise KeyboardInterrupt
+        engine.ctrl_c()  # an order in progress is finished first
+
+    try:
+        usual = signal.signal(signal.SIGINT, on_ctrl_c)
+    except ValueError:  # only possible outside the main thread: Ctrl+C then stops at once
+        usual = None
     try:
         while True:
             engine, began = None, time.monotonic()
@@ -120,6 +134,17 @@ def cmd_run(cfg: config.Config, _args) -> None:
                 engine = start(cfg, telegram)
                 engine.run()
             except config.ConfigError:
+                raise
+            except KeyboardInterrupt:
+                try:
+                    loose = engine.unprotected() if engine else []
+                except Exception:
+                    loose = []
+                if loose:
+                    goodbye += (
+                        f"\nACTION NEEDED: {', '.join(loose)} may have no stop-loss on the "
+                        "exchange right now. Start the bot again soon, or check your orders there."
+                    )
                 raise
             except Exception as e:  # start again here, and say so, rather than die quietly
                 log.exception("Unexpected error, starting again in 60 seconds")
@@ -138,12 +163,17 @@ def cmd_run(cfg: config.Config, _args) -> None:
                 telegram.flush()
                 time.sleep(60)
             finally:
-                if engine:
-                    engine.store.close()
+                try:
+                    if engine:
+                        engine.store.close()
+                except Exception as e:  # must not end the bot: start.bat would loop
+                    log.warning("Could not close the ledger: %s", e)
     except KeyboardInterrupt:
-        telegram.send("Bot stopped by you")
+        telegram.send(goodbye)
         telegram.flush()
     finally:
+        if usual:
+            signal.signal(signal.SIGINT, usual)
         lock.close()
 
 
@@ -201,7 +231,7 @@ def cmd_check(cfg: config.Config, _args) -> None:
         started = (config.ROOT / "data" / "live.db").exists()
         needed = open_store(cfg).number("cash") if started else cfg.capital
         free = free_balance(client, cfg.quote)
-        if free < needed:
+        if free < needed * 0.999:  # a few cents of rounding are no reason to fail
             raise ValueError(
                 f"{free:.2f} {cfg.quote} free in the account, but the bot counts on {needed:.2f}"
             )
@@ -260,6 +290,11 @@ def cmd_check(cfg: config.Config, _args) -> None:
         )
         if trial:
             step("Placing orders", lambda: allowed(kraken_trial_order))
+        # No order has this number. Kraken says so if the key may cancel orders at all.
+        step(
+            "Cancelling orders",
+            lambda: allowed(lambda: client.cancel_order("OAAAAA-AAAAA-AAAAAA", first)),
+        )
     sys.exit(0 if ok else 1)
 
 
@@ -363,7 +398,7 @@ def cmd_stopped(_cfg, _args) -> None:
         single_instance().close()
     except AlreadyRunning:
         print("The bot is running. Stop it first: press Ctrl+C in its window, then try again.")
-        sys.exit(1)
+        sys.exit(EXIT_RUNNING)
 
 
 def cmd_telegram_id(_cfg: config.Config, _args) -> None:
@@ -412,7 +447,16 @@ def main() -> None:
         if args.func is cmd_run and not isinstance(e, AlreadyRunning):  # nobody may be watching
             telegram = Telegram.from_env()
             telegram.send(f"Bot stopped and will not restart by itself: {e}")
-            telegram.flush()
+            try:
+                for attempt in range(10):  # right after sign-in the internet may not be up yet
+                    telegram.flush()
+                    if not telegram.outbox:
+                        break
+                    if not attempt:
+                        print("Telegram cannot be reached yet. Trying for a few minutes...")
+                    time.sleep(30)
+            except KeyboardInterrupt:
+                pass
         sys.exit(EXIT_CONFIG)
     except requests.RequestException as e:
         print(f"Error: Telegram is unreachable ({type(e).__name__})")

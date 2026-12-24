@@ -66,7 +66,17 @@ def connect(cfg: Config, name: str | None = None) -> ccxt.Exchange:
         }
     if name not in ccxt.exchanges:
         raise ConfigError(f'"{name}" is not an exchange name. Use small letters, such as "kraken".')
-    return getattr(ccxt, name)(options)
+    client = getattr(ccxt, name)(options)
+    pace = client.throttle
+
+    def throttle(cost=None) -> None:
+        # ccxt spaces its requests by the PC clock. After that clock is set back, it
+        # would wait until the old time comes round again, which can be hours.
+        client.lastRestRequestTimestamp = min(client.lastRestRequestTimestamp, client.milliseconds())
+        pace(cost)
+
+    client.throttle = throttle
+    return client
 
 
 def _refused(error: Exception) -> bool:
@@ -123,7 +133,8 @@ class Market:
                 )
 
     def refresh(self) -> None:
-        """Reload order rules and the exchange's clock. Both drift over months."""
+        """Reload the order rules, such as how many decimals a price may have. Exchanges
+        change them now and then, and refuse orders that follow the old ones."""
         self.client.load_markets(True)
 
     def clock_error(self) -> int:
@@ -133,12 +144,6 @@ class Market:
         asked = time.time()
         server = self.client.fetch_time()
         return int(server - (asked + time.time()) / 2 * 1000)
-
-    def forget_pacing(self) -> None:
-        """ccxt spaces its requests by the PC clock. After that clock is set back,
-        it would wait until the old time comes round again."""
-        if getattr(self.client, "lastRestRequestTimestamp", 0) > time.time() * 1000:
-            self.client.lastRestRequestTimestamp = 0
 
     def price(self, symbol: str) -> float:
         price = self.client.fetch_ticker(symbol).get("last")
@@ -313,6 +318,8 @@ class LiveBroker:
         if pos.stop_id:
             try:
                 self.client.cancel_order(pos.stop_id, pos.symbol)
+            except ccxt.AuthenticationError:
+                raise  # the API key may not cancel orders: the user has to hear that
             except ccxt.ExchangeError as e:  # already filled or cancelled
                 log.info("Cancelling stop %s: %s", pos.stop_id, e)
             for _ in range(5):
