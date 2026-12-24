@@ -112,6 +112,58 @@ then run `resolve` and follow its instructions. Leave the bot running meanwhile:
 if you still hold the coins, it places a new stop-loss within a minute of your
 answer.
 
+## MetaTrader 5 mode
+
+A second bot, separate from the one above. It trades the account that your
+MetaTrader 5 program is signed in to, for example at PU Prime or VT Markets:
+gold (XAUUSD) and the three crypto pairs that moved most in the last 24 hours.
+These are leveraged contracts, not coins, and the bot also sells short. You can
+lose money faster than with the spot bot. **Use a demo account first.**
+
+1. Run `setup.bat` if you have not yet, then `setup-mt5.bat`.
+2. Start MetaTrader 5, sign in, and turn on the **Algo Trading** button.
+3. Run `.venv\Scripts\python -m bot mt5-check`. It shows the account, the symbols
+   your broker offers and the current movers, and sends a Telegram test message.
+4. Run `start-mt5.bat`. MetaTrader 5 must stay open.
+
+On a demo account it trades at once. On a real account it refuses to start until
+`.env` contains `I_ACCEPT_LIVE_TRADING_RISK=yes`.
+
+### Three styles on one account
+
+| Style | Candles | Idea | Risk per trade |
+| --- | --- | --- | --- |
+| `nitro` | 15 min | Breakouts beyond the last 20 candles. Many trades, closed after 8 hours at most | 2% |
+| `moderate` | 1 hour | 20/50 EMA cross in the direction of the 200 EMA, held until the cross turns | 1% |
+| `sniper` | 4 hours | A pullback that ends inside a strong trend. Few trades, target three times the stop | 0.5% |
+
+Every trade is sent with its stop-loss, which rests with the broker and works
+while this PC is off. The risk shares and the list of coins are in the `[mt5]`
+part of `config.toml`. All styles together stop opening trades when the open
+ones could lose 6% of the account, after a 3% loss in one day, and after a 15%
+fall from the peak (until you send `/resume`). These limits count the whole
+account, including trades you place by hand, but the bot only ever closes its own.
+
+On real prices for BTC and ETH, with costs, each style came out near break-even
+over the period tested, some a little up and some a little down. Nothing here is
+evidence that a style makes money, and `nitro` pays the most in spread.
+
+### Switches on Telegram
+
+Send these to your Telegram bot. Only the chat in `.env` is obeyed.
+
+| Message | What it does |
+| --- | --- |
+| `/status` | Account, open trades and all switches |
+| `/off nitro` , `/on nitro` | A style: `nitro`, `moderate` or `sniper` |
+| `/off gold` , `/off crypto` | A group of assets |
+| `/off BTCUSD` | One symbol |
+| `/on all` | Everything back on |
+| `/pause` , `/resume` | Stop or allow all new trades |
+
+Switching something off stops new trades only. Open trades keep their stop-loss
+and are still closed by their own rules. A switch takes effect within 15 seconds.
+
 ## Updating
 
 Stop the bot with Ctrl+C, run `update.bat`, then run `start.bat` again. It gets

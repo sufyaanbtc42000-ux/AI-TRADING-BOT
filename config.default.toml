@@ -39,3 +39,19 @@ max_drawdown = 0.15       # halt new buys at -15% from peak until you resume
 # Used for paper trading and backtests. Check your exchange's real fee tier.
 fee = 0.004               # 0.4% per order
 slippage = 0.0005
+
+[mt5]
+# The MetaTrader 5 mode (start-mt5.bat). It trades the account that your MetaTrader 5
+# program is signed in to, with leverage, and may also sell short.
+gold = "XAUUSD"
+# Coins to choose from. The bot trades the ones that moved most in the last 24 hours.
+# A name your broker spells differently (such as BTCUSD.s) is found by its beginning.
+crypto = ["BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD", "BCHUSD", "ADAUSD", "DOGEUSD", "LINKUSD", "DOTUSD"]
+movers = 3
+poll_seconds = 15
+# Share of the account that one trade loses if its stop-loss is hit, per style.
+risk_nitro = 0.02
+risk_moderate = 0.01
+risk_sniper = 0.005
+max_open_risk = 0.06      # no new trade while the open ones could lose more than this together
+max_spread = 0.2          # skip a trade whose spread is more than this share of its stop distance

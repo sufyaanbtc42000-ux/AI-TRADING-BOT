@@ -46,6 +46,21 @@ class Costs:
 
 
 @dataclass(frozen=True)
+class Mt5Config:
+    """The MetaTrader 5 mode: "python -m bot mt5"."""
+
+    gold: str
+    crypto: list[str]
+    movers: int
+    poll_seconds: int
+    risk_nitro: float
+    risk_moderate: float
+    risk_sniper: float
+    max_open_risk: float
+    max_spread: float
+
+
+@dataclass(frozen=True)
 class Config:
     mode: str
     exchange: str
@@ -56,6 +71,7 @@ class Config:
     strategy: StrategyConfig
     risk: RiskConfig
     costs: Costs
+    mt5: Mt5Config
 
     @property
     def quote(self) -> str:
@@ -98,6 +114,7 @@ def load(path: Path | None = None) -> Config:
                 "strategy": StrategyConfig(**raw["strategy"]),
                 "risk": RiskConfig(**raw["risk"]),
                 "costs": Costs(**raw["costs"]),
+                "mt5": Mt5Config(**raw["mt5"]),
             }
         )
         validate(cfg)
@@ -157,6 +174,15 @@ def validate(cfg: Config) -> None:
     need(0 < r.max_drawdown < 1, "max_drawdown must be between 0 and 1")
     need(0 <= cfg.costs.fee < 0.1, "fee must be a fraction, e.g. 0.004 for 0.4%")
     need(0 <= cfg.costs.slippage < 0.1, "slippage must be a fraction")
+
+    m = cfg.mt5
+    need(bool(m.gold) and len(set(m.crypto)) == len(m.crypto), "mt5: gold is empty or crypto has duplicates")
+    need(0 <= m.movers <= 10, "mt5: movers must be between 0 and 10")
+    need(m.poll_seconds >= 5, "mt5: poll_seconds must be at least 5")
+    for risk in (m.risk_nitro, m.risk_moderate, m.risk_sniper):
+        need(0 < risk <= 0.05, "mt5: each risk must be between 0 and 0.05")
+    need(0 < m.max_open_risk <= 0.5, "mt5: max_open_risk must be between 0 and 0.5")
+    need(0 < m.max_spread < 1, "mt5: max_spread must be between 0 and 1")
 
     if cfg.live:
         need(

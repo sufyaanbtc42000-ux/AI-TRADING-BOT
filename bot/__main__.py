@@ -3,6 +3,7 @@ import dataclasses
 import errno
 import logging
 import logging.handlers
+import os
 import signal
 import socket
 import sys
@@ -70,15 +71,16 @@ class AlreadyRunning(config.ConfigError):
     pass
 
 
-def single_instance() -> socket.socket:
+def single_instance(port: int | None = None) -> socket.socket:
     """Hold a local port so that a second copy cannot trade at the same time."""
     lock = socket.socket()
+    port = port or LOCK_PORT
     try:
-        lock.bind(("127.0.0.1", LOCK_PORT))
+        lock.bind(("127.0.0.1", port))
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             raise AlreadyRunning("The bot is already running in another window.") from None
-        raise config.ConfigError(f"Cannot use local port {LOCK_PORT}: {e}") from None
+        raise config.ConfigError(f"Cannot use local port {port}: {e}") from None
     return lock
 
 
@@ -429,9 +431,97 @@ def cmd_backtest(cfg: config.Config, args) -> None:
     print("Past results do not predict future results.")
 
 
+def mt5_bot(cfg: config.Config, telegram: Telegram):
+    from .mt5 import Mt5Bot
+    from .terminal import Terminal
+
+    folder = config.ROOT / "data"
+    folder.mkdir(exist_ok=True)
+    return Mt5Bot(cfg, Store(folder / "mt5.db", 0.0), Terminal(), telegram)
+
+
+def mt5_account(bot) -> str:
+    """Sign-in details, after the checks that must pass before any trade."""
+    account = bot.terminal.account()
+    kind = "REAL" if account.real else "demo"
+    accepted = os.getenv("I_ACCEPT_LIVE_TRADING_RISK", "").strip().lower() == "yes"
+    if account.real and not accepted:
+        raise config.ConfigError(
+            "MetaTrader 5 is signed in to a REAL account. Try a demo account first. To trade "
+            "real money, put I_ACCEPT_LIVE_TRADING_RISK=yes in .env."
+        )
+    return f"{kind} account {account.login} on {account.server}, equity {account.equity:,.2f} {account.currency}"
+
+
+def cmd_mt5(cfg: config.Config, _args) -> None:
+    from .terminal import Mt5Error
+
+    setup_logging()
+    lock = single_instance(LOCK_PORT + 1)
+    keep_running()
+    telegram = Telegram.from_env("[MT5] ")
+    if not telegram.configured:
+        log.warning("Telegram is not set up in .env: no alerts and no switches from your phone")
+    try:
+        bot = mt5_bot(cfg, telegram)
+        while True:
+            try:
+                signed_in = mt5_account(bot)
+                break
+            except Mt5Error as e:
+                log.warning("Cannot start yet, trying again in 30s: %s", e)
+                telegram.send_once("start", f"Bot cannot start, still trying: {str(e)[:300]}")
+                telegram.flush()
+                time.sleep(30)
+        telegram.send(f"Bot started on your {signed_in}\nSend /help for the commands.")
+        bot.run()
+    except Mt5Error as e:
+        raise config.ConfigError(str(e)) from e
+    except KeyboardInterrupt:
+        telegram.send("Bot stopped by you. Open trades keep their stop-loss with the broker.")
+        telegram.flush()
+    finally:
+        lock.close()
+
+
+def cmd_mt5_check(cfg: config.Config, _args) -> None:
+    from .terminal import Mt5Error
+
+    try:
+        bot = mt5_bot(cfg, Telegram.from_env("[MT5] "))
+        print("Account:", mt5_account(bot))
+        account = bot.terminal.account()
+        print("Algo Trading button:", "on" if account.trade_allowed else "OFF - turn it on in MetaTrader 5")
+        kind = "several positions per symbol" if account.hedging else "one position per symbol"
+        print(f"Account type: {kind}" + ("" if account.hedging else " (the styles cannot overlap on a symbol)"))
+        bot._find_symbols()
+        bot._pick_movers()
+        gold = bot.names.get(cfg.mt5.gold)
+        print("Gold:", gold.name if gold else f"{cfg.mt5.gold} is NOT offered by this broker")
+        offered = ", ".join(s.name for want, s in bot.names.items() if want != cfg.mt5.gold)
+        print("Crypto offered:", offered or "none")
+        print("Biggest movers now:", ", ".join(bot.movers) or "none")
+        if bot.telegram.configured:
+            bot.telegram.send("Test message from the check. Send /help once the bot runs.")
+            bot.telegram.flush()
+            print("Telegram:", "test message sent" if not bot.telegram.outbox else "NOT sent, see above")
+        else:
+            print("Telegram: NOT set up in .env")
+    except Mt5Error as e:
+        raise config.ConfigError(str(e)) from e
+
+
+def mt5_running() -> bool:
+    try:
+        single_instance(LOCK_PORT + 1).close()
+    except AlreadyRunning:
+        return True
+    return False
+
+
 def cmd_stopped(_cfg, _args) -> None:
     """For update.bat: files must not change underneath a running bot."""
-    if running():
+    if running() or mt5_running():
         print("The bot is running. Stop it first: press Ctrl+C in its window, then try again.")
         sys.exit(EXIT_RUNNING)
 
@@ -470,6 +560,8 @@ def main() -> None:
     add("pause", cmd_pause, "stop opening new trades")
     add("resume", cmd_resume, "allow new trades again")
     add("telegram-id", cmd_telegram_id, "find your Telegram chat id")
+    add("mt5", cmd_mt5, "trade your MetaTrader 5 account")
+    add("mt5-check", cmd_mt5_check, "test MetaTrader 5, your broker's symbols and Telegram")
     add("stopped", cmd_stopped, "check that the bot is not running")
     add("autostart", cmd_autostart, "start the bot when you sign in to Windows")
     sub = add("resolve", cmd_resolve, "unfreeze a symbol after checking the exchange")
@@ -489,7 +581,7 @@ def main() -> None:
         args.func(config.load() if needs_settings else None, args)
     except config.ConfigError as e:
         print(f"Error: {e}")
-        if args.func is cmd_run and not isinstance(e, AlreadyRunning):  # nobody may be watching
+        if args.func in (cmd_run, cmd_mt5) and not isinstance(e, AlreadyRunning):  # nobody may be watching
             telegram = Telegram.from_env()
             telegram.send(f"Bot stopped and will not restart by itself: {e}")
             try:
