@@ -1,9 +1,40 @@
-"""Keep a Windows PC and its Command Prompt window from pausing the bot."""
+"""Windows only: start at sign-in, and keep the PC and the window from pausing the bot."""
 
 import logging
+import os
 import sys
+from pathlib import Path
+
+from .config import ConfigError
 
 log = logging.getLogger(__name__)
+STARTUP_FILE = r"Microsoft\Windows\Start Menu\Programs\Startup\ai-trading-bot.bat"
+
+
+def startup_line(start_bat: str, encoding: str = "oem") -> bytes:
+    """The line for the Startup folder, in the form Command Prompt will read at sign-in."""
+    # In a batch file a percent sign only stands for itself when it is doubled.
+    line = '@"{}"\r\n'.format(start_bat.replace("%", "%%"))
+    try:
+        return line.encode(encoding)
+    except UnicodeEncodeError:
+        raise ConfigError(
+            "The name of the bot's folder has letters that Windows cannot use at sign-in. "
+            "Move the bot to a folder with plain letters, then run autostart.bat again."
+        ) from None
+
+
+def autostart(folder: Path) -> str:
+    """Start `folder`'s start.bat whenever the user signs in to Windows.
+    autostart.bat turns it off again by itself: that must work even if Python does not."""
+    appdata = os.environ.get("APPDATA")
+    if sys.platform != "win32" or not appdata:
+        raise ConfigError("Autostart is for Windows only.")
+    try:
+        (Path(appdata) / STARTUP_FILE).write_bytes(startup_line(str(folder / "start.bat")))
+    except OSError as e:
+        raise ConfigError(f"Could not turn autostart on: {e}") from None
+    return "Autostart is on: the bot will start when you sign in to Windows."
 
 
 def keep_running() -> None:

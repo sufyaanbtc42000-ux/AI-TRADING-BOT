@@ -57,7 +57,7 @@ class FakeClient:
         self.balance = 10_000.0
         self.markets = {SYM: {"spot": True, "active": True}}
 
-    def load_markets(self):
+    def load_markets(self, reload=False):
         return self.markets
 
     def market(self, _symbol):
@@ -793,7 +793,7 @@ def test_too_small_to_sell_again_is_not_bought(cfg):
     """Binance takes its fee in coins, which can leave less than its minimum order."""
 
     class Tiny:
-        def load_markets(self):
+        def load_markets(self, reload=False):
             pass
 
         def market(self, _s):
@@ -970,12 +970,12 @@ class Site:
         return reply
 
 
-def run_check(cfg, client, tmp_path, monkeypatch, capsys, spent=0.0):
+def run_check(cfg, client, tmp_path, monkeypatch, capsys, spent=0.0, telegram=None):
     monkeypatch.setattr(cli, "connect", lambda _cfg: client)
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
-    monkeypatch.setattr(Telegram, "call", lambda *_a, **_k: {"ok": True})
+    monkeypatch.setattr(Telegram, "call", telegram or (lambda *_a, **_k: {"ok": True}))
     if spent:
         store = cli.open_store(cfg)
         store.open_position(cfg.symbols[0], Fill(1.0, spent, 0.0), 1.0)

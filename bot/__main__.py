@@ -7,6 +7,7 @@ import signal
 import socket
 import sys
 import time
+from pathlib import Path
 
 import ccxt
 import requests
@@ -16,7 +17,7 @@ from .engine import CLI, CLOCK_TOLERANCE_MS, DRAWDOWN, SPARE_CANDLES, Engine
 from .exchange import LiveBroker, Market, PaperBroker, connect, free_balance
 from .store import Fill, Store
 from .telegram import Telegram
-from .windows import keep_running
+from .windows import autostart, keep_running
 
 log = logging.getLogger("bot")
 LOCK_PORT = 47653
@@ -401,6 +402,14 @@ def cmd_stopped(_cfg, _args) -> None:
         sys.exit(EXIT_RUNNING)
 
 
+def cmd_autostart(_cfg, _args) -> None:
+    """For autostart.bat, which runs this from the bot's folder."""
+    # That folder's path is taken as the user sees it: a network drive keeps its
+    # letter, which Command Prompt needs.
+    here = Path.cwd()
+    print(autostart(here if (here / "start.bat").exists() else config.ROOT))
+
+
 def cmd_telegram_id(_cfg: config.Config, _args) -> None:
     telegram = Telegram.from_env()
     if not telegram.token:
@@ -428,6 +437,7 @@ def main() -> None:
     add("resume", cmd_resume, "allow new trades again")
     add("telegram-id", cmd_telegram_id, "find your Telegram chat id")
     add("stopped", cmd_stopped, "check that the bot is not running")
+    add("autostart", cmd_autostart, "start the bot when you sign in to Windows")
     sub = add("resolve", cmd_resolve, "unfreeze a symbol after checking the exchange")
     sub.add_argument("symbol")
     choice = sub.add_mutually_exclusive_group()
@@ -441,7 +451,8 @@ def main() -> None:
 
     args = parser.parse_args()
     try:
-        args.func(None if args.func is cmd_stopped else config.load(), args)
+        needs_settings = args.func not in (cmd_stopped, cmd_autostart)
+        args.func(config.load() if needs_settings else None, args)
     except config.ConfigError as e:
         print(f"Error: {e}")
         if args.func is cmd_run and not isinstance(e, AlreadyRunning):  # nobody may be watching

@@ -42,8 +42,9 @@ that is being placed at that moment is finished first.
 
 ### Running 24/7
 
-- Run `autostart.bat` once to start the bot whenever you sign in to Windows.
-  After a reboot (such as a Windows update) it waits until you sign in.
+- Run `autostart.bat` once to start the bot whenever you sign in to Windows
+  (`autostart.bat off` undoes it). After a reboot, such as a Windows update, it
+  waits until you sign in.
 - The bot stops Windows from sleeping when idle. A laptop lid, a power cut or
   choosing Sleep yourself still stops it.
 - Leave "Set time automatically" on in Windows. If the PC clock is wrong, the
