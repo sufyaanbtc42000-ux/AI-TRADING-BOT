@@ -1,0 +1,245 @@
+"""Market data and order execution (simulated or real)."""
+
+import logging
+import os
+import time
+
+import ccxt
+
+from .config import Config
+from .store import Fill, Position, Store
+
+log = logging.getLogger(__name__)
+
+
+class Rejected(Exception):
+    """The exchange definitely did not execute the order."""
+
+
+class Unknown(Exception):
+    """An order may or may not have executed. A human has to look."""
+
+
+class StopMissing(Exception):
+    """The stop-loss order is no longer on the exchange."""
+
+
+def connect(cfg: Config, name: str | None = None) -> ccxt.Exchange:
+    options = {"enableRateLimit": True, "timeout": 20000}
+    if cfg.live and name is None:
+        options |= {
+            "apiKey": os.environ["EXCHANGE_API_KEY"].strip(),
+            "secret": os.environ["EXCHANGE_API_SECRET"].strip(),
+        }
+    name = name or cfg.exchange
+    if name not in ccxt.exchanges:
+        raise ValueError(f"unknown exchange {name!r}")
+    return getattr(ccxt, name)(options)
+
+
+def _fees(order: dict) -> list[dict]:
+    fees = order.get("fees") or [order.get("fee") or {}]
+    return [f for f in fees if f.get("cost") is not None and f.get("currency")]
+
+
+class Market:
+    """Public market data."""
+
+    def __init__(self, client: ccxt.Exchange, cfg: Config):
+        self.client = client
+        self.cfg = cfg
+
+    def check_symbols(self) -> None:
+        self.client.load_markets()
+        for symbol in self.cfg.symbols:
+            market = self.client.markets.get(symbol)
+            if not market or not market.get("spot") or market.get("active") is False:
+                raise ValueError(f"{symbol} is not an active spot pair on {self.client.id}")
+
+    def price(self, symbol: str) -> float:
+        price = self.client.fetch_ticker(symbol).get("last")
+        if not price or price <= 0:
+            raise ccxt.BadResponse(f"no price for {symbol}")
+        return float(price)
+
+    def candles(self, symbol: str, count: int, now_ms: int | None = None) -> list[list[float]]:
+        """The last `count` closed candles, oldest first."""
+        step = self.cfg.timeframe_ms
+        now_ms = now_ms or int(time.time() * 1000)
+        since = (now_ms // step - count) * step
+        found: dict[int, list[float]] = {}
+        while since + step <= now_ms:
+            batch = self.client.fetch_ohlcv(symbol, self.cfg.timeframe, since=since, limit=1000)
+            fresh = [c for c in batch if c[0] >= since]
+            if not fresh:
+                break
+            found.update((c[0], c) for c in fresh)
+            since = max(c[0] for c in fresh) + step
+        closed = [found[t] for t in sorted(found) if t + step <= now_ms]
+        return closed[-count:]
+
+    def round_qty(self, symbol: str, qty: float, price: float) -> float:
+        """Round down to the exchange's step; 0 if below its minimum order."""
+        self.client.load_markets()
+        try:
+            qty = float(self.client.amount_to_precision(symbol, qty))
+        except ccxt.InvalidOrder:  # rounds to zero
+            return 0.0
+        limits = self.client.market(symbol)["limits"]
+        min_qty = (limits.get("amount") or {}).get("min") or 0
+        min_cost = (limits.get("cost") or {}).get("min") or 0
+        # Leave room so the later sell and stop orders also clear the minimum.
+        if qty < min_qty * 1.05 or qty * price < min_cost * 1.2:
+            return 0.0
+        return qty
+
+
+class PaperBroker:
+    """Fills orders instantly at the current price plus slippage and fees."""
+
+    def __init__(self, cfg: Config):
+        self.costs = cfg.costs
+
+    def buy(self, symbol: str, qty: float, price: float) -> Fill:
+        gross = qty * price * (1 + self.costs.slippage)
+        return Fill(qty, gross, gross * self.costs.fee)
+
+    def sell(self, pos: Position, price: float) -> Fill:
+        gross = pos.qty * price * (1 - self.costs.slippage)
+        return Fill(pos.qty, gross, gross * self.costs.fee)
+
+    def place_stop(self, pos: Position) -> str:
+        return "paper"
+
+    def check_stop(self, pos: Position, price: float) -> Fill | None:
+        return self.sell(pos, price) if price <= pos.stop else None
+
+
+class LiveBroker:
+    """Real spot orders. The stop-loss rests on the exchange, so it still works
+    if this PC, its power or its internet goes down.
+
+    Every order is written to the ledger as pending before it is sent. If the
+    reply never arrives the pending row stays, and that symbol is frozen rather
+    than risking the same order twice.
+    """
+
+    def __init__(self, client: ccxt.Exchange, cfg: Config, store: Store):
+        self.client = client
+        self.cfg = cfg
+        self.store = store
+
+    def _submit(self, symbol: str, side: str, qty: float, price: float | None, params: dict) -> str:
+        kind = "stop-loss" if params else f"market {side}"
+        self.store.set_pending(symbol, f"{kind} {qty:.8g}")
+        try:
+            order = self.client.create_order(symbol, "market", side, qty, price, params)
+        except ccxt.ExchangeError as e:
+            self.store.clear_pending(symbol)
+            raise Rejected(f"{kind} rejected: {e}") from e
+        except Exception as e:
+            raise Unknown(f"{kind} sent but got no clear answer: {e}") from e
+        if not order.get("id"):
+            raise Unknown(f"{kind} sent but no order id came back")
+        self.store.set_pending(symbol, f"{kind} {qty:.8g}, order {order['id']}")
+        self._last = order
+        return order["id"]
+
+    def _fill(self, order: dict, symbol: str) -> Fill:
+        filled = float(order.get("filled") or 0)
+        gross = float(order.get("cost") or 0) or filled * float(order.get("average") or 0)
+        if filled <= 0 or gross <= 0:
+            raise Unknown(f"order {order.get('id')} has no fill details")
+        base, quote = symbol.split("/")
+        fees = _fees(order)
+        qty, fee = filled, 0.0
+        for f in fees:
+            if f["currency"] == base:
+                # Taken out of the coins traded. On a buy we simply hold fewer.
+                if order.get("side") == "buy":
+                    qty -= float(f["cost"])
+                else:
+                    fee += float(f["cost"]) * gross / filled
+            elif f["currency"] == quote:
+                fee += float(f["cost"])
+            else:  # e.g. BNB: estimate
+                fee += gross * self.cfg.costs.fee
+        if not fees:
+            fee = gross * self.cfg.costs.fee
+        return Fill(qty, gross, fee)
+
+    def _await_fill(self, order_id: str, symbol: str, qty: float, side: str) -> Fill:
+        created = self._last
+        order = created
+        for attempt in range(10):
+            try:
+                order = self.client.fetch_order(order_id, symbol)
+            except Exception as e:
+                log.warning("Could not read order %s yet: %s", order_id, e)
+            if order.get("status") in ("closed", "canceled", "expired", "rejected"):
+                break
+            time.sleep(min(1 + attempt, 5))
+        else:
+            raise Unknown(f"order {order_id} is still not finished")
+
+        filled = float(order.get("filled") or 0)
+        if filled == 0 and order["status"] != "closed":
+            self.store.clear_pending(symbol)
+            raise Rejected(f"order {order_id} ended as {order['status']} with nothing filled")
+        if side == "sell" and filled < qty * 0.999:
+            raise Unknown(f"sell {order_id} only filled {filled:.8g} of {qty:.8g}")
+        # Some exchanges report fees only in the reply to the order itself.
+        return self._fill({**order, "side": side, "fees": _fees(order) or _fees(created)}, symbol)
+
+    def buy(self, symbol: str, qty: float, price: float) -> Fill:
+        free = float(self.client.fetch_balance().get(self.cfg.quote, {}).get("free") or 0)
+        needed = qty * price * (1 + self.cfg.costs.fee)
+        if free < needed:
+            raise Rejected(f"needs {needed:.2f} {self.cfg.quote}, account has {free:.2f} free")
+        order_id = self._submit(symbol, "buy", qty, None, {})
+        return self._await_fill(order_id, symbol, qty, "buy")
+
+    def _sellable(self, pos: Position) -> float:
+        # Rounded down; the dust left over is too small to trade.
+        return float(self.client.amount_to_precision(pos.symbol, pos.qty))
+
+    def sell(self, pos: Position, price: float) -> Fill:
+        """Cancel the stop, then sell. If the stop filled first, use that fill."""
+        self.client.load_markets()
+        if pos.stop_id:
+            try:
+                self.client.cancel_order(pos.stop_id, pos.symbol)
+            except ccxt.ExchangeError as e:  # already filled or cancelled
+                log.info("Cancelling stop %s: %s", pos.stop_id, e)
+            for _ in range(5):
+                try:
+                    filled = self.check_stop(pos, price)
+                except StopMissing:
+                    break
+                if filled:
+                    return filled
+                time.sleep(1)
+            else:
+                raise RuntimeError(f"stop for {pos.symbol} not cancelled yet, will retry")
+        qty = self._sellable(pos)
+        order_id = self._submit(pos.symbol, "sell", qty, None, {})
+        return self._await_fill(order_id, pos.symbol, qty, "sell")
+
+    def place_stop(self, pos: Position) -> str:
+        self.client.load_markets()
+        return self._submit(
+            pos.symbol, "sell", self._sellable(pos), None, {"stopLossPrice": pos.stop}
+        )
+
+    def check_stop(self, pos: Position, price: float) -> Fill | None:
+        order = self.client.fetch_order(pos.stop_id, pos.symbol)
+        status = order.get("status")
+        if status == "closed":
+            return self._fill({**order, "side": "sell"}, pos.symbol)
+        if status in ("canceled", "expired", "rejected"):
+            if float(order.get("filled") or 0) > 0:
+                note = f"stop {pos.stop_id} was cancelled after a partial fill"
+                self.store.set_pending(pos.symbol, note)
+                raise Unknown(note)
+            raise StopMissing(pos.symbol)
+        return None

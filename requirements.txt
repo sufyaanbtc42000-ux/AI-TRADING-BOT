@@ -1,0 +1,4 @@
+ccxt>=4.5,<5
+python-dotenv>=1,<2
+requests>=2.31,<3
+pytest>=8

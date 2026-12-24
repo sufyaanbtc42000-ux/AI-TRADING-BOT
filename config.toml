@@ -1,0 +1,38 @@
+# "paper" = simulated money, real prices. "live" = real orders with real money.
+mode = "paper"
+
+# Paper mode works with most ccxt exchanges. Live mode supports: kraken, binance
+exchange = "kraken"
+
+# Spot pairs only. All must share the same quote currency.
+symbols = ["BTC/USD", "ETH/USD"]
+
+timeframe = "4h"
+poll_seconds = 60
+
+# How much the bot may use, in the quote currency. It keeps its own ledger and
+# never counts anything else in your account. Fixed when the ledger is first
+# created (data/paper.db or data/live.db).
+capital = 1000.0
+
+[strategy]
+# Buy when the fast EMA is above the slow EMA and price is above the trend EMA,
+# and that has just become true. Sell when the fast EMA drops below the slow one.
+fast_ema = 20
+slow_ema = 50
+trend_ema = 200
+rsi_period = 14
+rsi_max = 75          # skip entries that are already overheated
+atr_period = 14
+atr_stop = 2.5        # stop-loss distance below entry, in ATRs
+
+[risk]
+risk_per_trade = 0.01     # lose about 1% of equity if the stop is hit
+max_position = 0.25       # at most 25% of equity in one coin
+daily_loss_limit = 0.03   # no new buys for the rest of the UTC day after -3%
+max_drawdown = 0.15       # halt new buys at -15% from peak until you resume
+
+[costs]
+# Used for paper trading and backtests. Check your exchange's real fee tier.
+fee = 0.004               # 0.4% per order
+slippage = 0.0005
