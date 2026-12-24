@@ -104,6 +104,13 @@ class Market:
                 raise ConfigError(f"{symbol} is not a spot pair on {self.client.id}")
             if market.get("active") is False:
                 log.warning("%s is not trading on %s right now", symbol, self.client.id)
+            # Binance allows stop-loss market orders only on some pairs.
+            kinds = (market.get("info") or {}).get("orderTypes")
+            if self.cfg.live and self.client.id == "binance" and "STOP_LOSS" not in (kinds or []):
+                raise ConfigError(
+                    f"Binance does not allow stop-loss market orders for {symbol}, "
+                    "so the bot could not protect it. Choose another pair."
+                )
 
     def refresh(self) -> None:
         """Reload order rules and the exchange's clock. Both drift over months."""

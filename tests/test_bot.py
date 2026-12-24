@@ -775,7 +775,7 @@ def test_check_says_so_if_kraken_ever_placed_the_trial_order(cfg, tmp_path, monk
 ])
 def test_check_reads_what_a_binance_key_may_do(key, expected, cfg, tmp_path, monkeypatch, capsys):
     live_cfg = dataclasses.replace(cfg, mode="live", exchange="binance", symbols=["BTC/USDT"])
-    client = offline("binance", live_cfg, "BTC/USDT", {})
+    client = offline("binance", live_cfg, "BTC/USDT", {"orderTypes": ["MARKET", "STOP_LOSS"]})
     now = int(time.time() * 1000)
     site = Site(client, {
         "/api/v3/ticker/24hr": {"symbol": "BTCUSDT", "lastPrice": "100.0"},
@@ -1034,6 +1034,18 @@ def test_backtest_stops_buying_at_the_drawdown_limit_and_says_so(cfg):
     assert halted.halted_at and len(halted.trades) < len(free.trades)
     assert "The drawdown limit was reached on" in backtest.report(SYM, candles, risky)
     assert "drawdown limit" not in backtest.report(SYM, walk(1500), cfg)
+
+
+def test_binance_pair_without_stop_loss_orders_is_refused_before_trading(cfg):
+    live_cfg = dataclasses.replace(cfg, mode="live", exchange="binance")
+    client = FakeClient()
+    client.id = "binance"
+    client.markets[SYM]["info"] = {"orderTypes": ["LIMIT", "MARKET", "STOP_LOSS_LIMIT"]}
+    with pytest.raises(config.ConfigError, match="does not allow stop-loss market orders"):
+        Market(client, live_cfg).check_symbols()
+    Market(client, cfg).check_symbols()  # paper trading does not need them
+    client.markets[SYM]["info"]["orderTypes"].append("STOP_LOSS")
+    Market(client, live_cfg).check_symbols()
 
 
 def test_unknown_exchange_name_is_a_settings_error(cfg):

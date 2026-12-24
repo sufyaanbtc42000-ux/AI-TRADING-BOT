@@ -7,6 +7,9 @@ if errorlevel 1 goto done
 
 git fetch origin main
 if errorlevel 1 goto failed
+rem Switching to a main branch without the bot would remove it from this folder.
+git cat-file -e origin/main:start.bat 2>nul
+if errorlevel 1 goto notmerged
 git checkout main
 if errorlevel 1 goto failed
 git merge --ff-only origin/main
@@ -18,6 +21,10 @@ goto done
 
 :nosetup
 echo Run setup.bat first.
+goto done
+
+:notmerged
+echo The bot is not on the main branch on GitHub yet. Merge its pull request there first.
 goto done
 
 :failed

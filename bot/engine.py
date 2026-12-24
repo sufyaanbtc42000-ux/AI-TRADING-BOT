@@ -55,8 +55,9 @@ class Engine:
 
         def each(step) -> None:
             for symbol in symbols:
-                if symbol in self.store.pending():
-                    errors[symbol] = Unknown(self.store.pending()[symbol])
+                pending = self.store.pending().get(symbol)
+                if pending:
+                    errors[symbol] = Unknown(pending)
                 elif symbol not in errors:  # never trade on an old price
                     try:
                         step(symbol)
@@ -227,7 +228,7 @@ class Engine:
         floor = self.store.number("day_start") * (1 - self.cfg.risk.daily_loss_limit)
         if self.store.get("loss_day") != day and self.equity() <= floor:
             self.store.set(loss_day=day)
-        return self.store.get("loss_day") == day
+        return bool(day) and self.store.get("loss_day") == day
 
     def _update_limits(self) -> str:
         """Roll the day over and apply the drawdown halt. Returns why it could not, if so."""
