@@ -21,6 +21,8 @@ ACCOUNT_CHECK_SECONDS = 3600
 CLOCK_CHECK_SECONDS = 3600
 CLOCK_TOLERANCE_MS = 30_000
 STOP_ATTEMPTS = 3
+SAME_PRESS_SECONDS = 2  # a double tap on Ctrl+C, or a key held down, counts as one press
+WAIT_NOTE = b"Stopping when this step is done. Press Ctrl+C again to stop at once.\r\n"
 DRAWDOWN = "maximum drawdown reached"
 CLI = r".venv\Scripts\python -m bot"  # how the README tells the user to run commands
 
@@ -41,7 +43,8 @@ class Engine:
         self.clock_check_at = 0.0
         self.account_check_at = 0.0
         self.working = False  # in the middle of a round
-        self.stop_asked = False
+        self.stop_asked: float | None = None  # when Ctrl+C was pressed in the middle of a round
+        self.cancelled: dict[str, str | None] = {}  # stop orders that a sale may have cancelled
 
     # Loop ---------------------------------------------------------------
 
@@ -59,28 +62,36 @@ class Engine:
                 self.telegram.forget("error:Main loop")
             except Exception as e:  # a bad minute must not end the bot
                 self._problem("Main loop", e)
-            self.working = False
-            if self.stop_asked:  # Ctrl+C was pressed during that round
+            finally:
+                self.working = False
+            if self.stop_asked is not None:  # Ctrl+C was pressed during that round
                 raise KeyboardInterrupt
             self.telegram.flush()
             time.sleep(max(1.0, self.cfg.poll_seconds - (time.monotonic() - started)))
 
-    def ctrl_c(self, *_signal) -> None:
-        """Ctrl+C in the middle of a round waits for its end, so that no order is left
-        half done. A second Ctrl+C stops at once."""
-        if not self.working or self.stop_asked:
-            raise KeyboardInterrupt
-        self.stop_asked = True
-        try:  # not print(): this can run in the middle of another print
-            os.write(1, b"Stopping when this step is done. Press Ctrl+C again to stop at once.\r\n")
-        except OSError:
-            pass
+    def ctrl_c(self) -> bool:
+        """Ctrl+C in the middle of a round waits for the round to end, so that no order is
+        left half done. Returns whether the bot has to wait: not if it is pressed again."""
+        if not self.working:
+            return False
+        now = time.monotonic()
+        if self.stop_asked is None:
+            self.stop_asked = now
+            try:  # not print(): this can run in the middle of another print
+                os.write(1, WAIT_NOTE)
+            except OSError:
+                pass
+        return now - self.stop_asked < SAME_PRESS_SECONDS
 
     def unprotected(self) -> list[str]:
         """Pairs that may have no stop-loss on the exchange right now."""
         if not self.cfg.live:
             return []
-        bare = [p.symbol for p in self.store.positions().values() if not p.stop_id]
+        bare = [
+            p.symbol
+            for p in self.store.positions().values()
+            if not p.stop_id or p.stop_id == self.cancelled.get(p.symbol)
+        ]
         return list(dict.fromkeys([*bare, *self.store.pending()]))
 
     def tick(self) -> None:
@@ -251,6 +262,7 @@ class Engine:
         return None
 
     def _sell(self, pos: Position, price: float, reason: str) -> None:
+        self.cancelled[pos.symbol] = pos.stop_id  # the broker cancels it before it sells
         try:
             fill = self.broker.sell(pos, price)
         except Rejected as e:

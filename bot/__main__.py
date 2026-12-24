@@ -117,12 +117,21 @@ def cmd_run(cfg: config.Config, _args) -> None:
         log.warning("Telegram is not set up in .env: alerts only go to this window and the log")
     crashes = 0
     engine = None
-    goodbye = "Bot stopped by you"
+    leaving = False
 
     def on_ctrl_c(*_signal) -> None:
-        if not engine:
-            raise KeyboardInterrupt
-        engine.ctrl_c()  # an order in progress is finished first
+        # In the middle of a round, an order in progress is finished first. And once the
+        # goodbye is on its way, pressing again must not cut it short.
+        if leaving or (engine and engine.ctrl_c()):
+            return
+        raise KeyboardInterrupt
+
+    def close_ledger() -> None:
+        try:
+            if engine:
+                engine.store.close()
+        except Exception as e:  # must not end the bot: start.bat would loop
+            log.warning("Could not close the ledger: %s", e)
 
     try:
         usual = signal.signal(signal.SIGINT, on_ctrl_c)
@@ -135,17 +144,6 @@ def cmd_run(cfg: config.Config, _args) -> None:
                 engine = start(cfg, telegram)
                 engine.run()
             except config.ConfigError:
-                raise
-            except KeyboardInterrupt:
-                try:
-                    loose = engine.unprotected() if engine else []
-                except Exception:
-                    loose = []
-                if loose:
-                    goodbye += (
-                        f"\nACTION NEEDED: {', '.join(loose)} may have no stop-loss on the "
-                        "exchange right now. Start the bot again soon, or check your orders there."
-                    )
                 raise
             except Exception as e:  # start again here, and say so, rather than die quietly
                 log.exception("Unexpected error, starting again in 60 seconds")
@@ -163,16 +161,23 @@ def cmd_run(cfg: config.Config, _args) -> None:
                     )
                 telegram.flush()
                 time.sleep(60)
-            finally:
-                try:
-                    if engine:
-                        engine.store.close()
-                except Exception as e:  # must not end the bot: start.bat would loop
-                    log.warning("Could not close the ledger: %s", e)
+            close_ledger()
     except KeyboardInterrupt:
+        leaving = True
+        goodbye = "Bot stopped by you"
+        try:
+            loose = engine.unprotected() if engine else []
+        except Exception:
+            loose = []
+        if loose:
+            goodbye += (
+                f"\nACTION NEEDED: {', '.join(loose)} may have no stop-loss on the "
+                "exchange right now. Start the bot again soon, or check your orders there."
+            )
         telegram.send(goodbye)
         telegram.flush()
     finally:
+        close_ledger()
         if usual:
             signal.signal(signal.SIGINT, usual)
         lock.close()
@@ -461,7 +466,7 @@ def main() -> None:
             try:
                 for attempt in range(10):  # right after sign-in the internet may not be up yet
                     telegram.flush()
-                    if not telegram.outbox:
+                    if not telegram.outbox or telegram.refusals:  # sent, or Telegram said no
                         break
                     if not attempt:
                         print("Telegram cannot be reached yet. Trying for a few minutes...")
@@ -469,6 +474,8 @@ def main() -> None:
             except KeyboardInterrupt:
                 pass
         sys.exit(EXIT_CONFIG)
+    except KeyboardInterrupt:
+        pass  # an ordinary way to stop: start.bat starts the bot again after any other ending
     except requests.RequestException as e:
         print(f"Error: Telegram is unreachable ({type(e).__name__})")
         sys.exit(1)

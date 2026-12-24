@@ -1180,28 +1180,32 @@ def test_an_unexpected_error_is_reported_once_and_the_bot_starts_again(cfg, monk
 
 def test_ctrl_c_waits_for_the_round_in_progress(live, monkeypatch, capfd):
     engine = live.engine
-    with pytest.raises(KeyboardInterrupt):
-        engine.ctrl_c()  # nothing in progress: stops at once
+    assert not engine.ctrl_c()  # nothing in progress: no need to wait
     rounds = []
 
     def tick():
         rounds.append("began")
-        engine.ctrl_c()  # pressed while an order is on its way
+        assert engine.ctrl_c()  # pressed while an order is on its way: wait for it
         rounds.append("finished")
 
     monkeypatch.setattr(engine, "tick", tick)
     monkeypatch.setattr(engine_module.time, "sleep", lambda _s: pytest.fail("kept running"))
     with pytest.raises(KeyboardInterrupt):
         engine.run()
-    assert rounds == ["began", "finished"]
+    assert rounds == ["began", "finished"] and not engine.working
     assert "Stopping when this step is done" in capfd.readouterr().out
 
 
-def test_a_second_ctrl_c_stops_at_once(live):
+def test_a_second_ctrl_c_does_not_wait_but_a_double_tap_is_one_press(live, monkeypatch, capfd):
+    clock = [1000.0]
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock[0])
     live.engine.working = True
-    live.engine.ctrl_c()
-    with pytest.raises(KeyboardInterrupt):
-        live.engine.ctrl_c()
+    assert live.engine.ctrl_c()
+    clock[0] = 1001.9  # a double tap, or the key is still held down
+    assert live.engine.ctrl_c()
+    clock[0] = 1002.0
+    assert not live.engine.ctrl_c()  # pressed again on purpose
+    assert capfd.readouterr().out.count("Stopping when this step is done") == 1
 
 
 def test_stopping_says_which_coins_may_have_no_stop_loss(cfg, monkeypatch):

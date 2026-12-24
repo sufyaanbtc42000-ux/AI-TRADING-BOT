@@ -658,14 +658,142 @@ def test_a_frozen_pair_counts_as_unprotected_even_with_nothing_in_the_ledger(liv
     assert live.pos is None and live.engine.unprotected() == [SYM]
 
 
+def _press_ctrl_c():
+    cli.signal.getsignal(cli.signal.SIGINT)(cli.signal.SIGINT, None)
+
+
+def _run_until_stopped(monkeypatch, rig):
+    """The real cmd_run around the rig's bot. Returns its last words on Telegram."""
+    sent = []
+    monkeypatch.setattr(rig.store, "close", lambda: None)
+    monkeypatch.setattr(cli, "setup_logging", lambda: None)
+    monkeypatch.setattr(cli, "keep_running", lambda: None)
+    monkeypatch.setattr(cli, "start", lambda _cfg, _telegram: rig.engine)
+    monkeypatch.setattr(Telegram, "send", lambda _self, text: sent.append(text))
+    before = cli.signal.getsignal(cli.signal.SIGINT)
+    try:
+        cli.cmd_run(rig.cfg, None)
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl+C ended the bot with an error")
+    assert cli.signal.getsignal(cli.signal.SIGINT) is before
+    return sent
+
+
 def test_ctrl_c_between_two_rounds_stops_at_once(paper, monkeypatch):
     rounds = []
     monkeypatch.setattr(paper.engine, "tick", lambda: rounds.append(1))
     # Pressed while the bot waits for the next minute.
-    monkeypatch.setattr(engine_module.time, "sleep", lambda _s: paper.engine.ctrl_c())
-    with pytest.raises(KeyboardInterrupt):
+    monkeypatch.setattr(engine_module.time, "sleep", lambda _s: _press_ctrl_c())
+    assert _run_until_stopped(monkeypatch, paper) == ["Bot stopped by you"] and rounds == [1]
+
+
+def test_ctrl_c_pressed_again_during_the_goodbye_changes_nothing(paper, monkeypatch):
+    """It must not end the bot with an error: start.bat would start it again."""
+    stopping, delivered = [], []
+
+    def sleep(_seconds):
+        stopping.append(1)
+        _press_ctrl_c()
+
+    def flush(_self):
+        if stopping:  # the goodbye is on its way to Telegram, and the user is impatient
+            _press_ctrl_c()
+            _press_ctrl_c()
+            delivered.append(1)
+
+    monkeypatch.setattr(paper.engine, "tick", lambda: None)
+    monkeypatch.setattr(engine_module.time, "sleep", sleep)
+    monkeypatch.setattr(Telegram, "flush", flush)
+    assert _run_until_stopped(monkeypatch, paper) == ["Bot stopped by you"] and delivered == [1]
+
+
+def test_a_stop_forced_in_the_middle_of_a_sale_says_the_coin_may_have_no_stop_loss(
+    live, monkeypatch
+):
+    live.tick(enter=True)
+    stop_id, fetch = live.pos.stop_id, live.client.fetch_order
+
+    def fetch_order(order_id, symbol):
+        # The stop-loss has just been cancelled for the sale. Ctrl+C, and later once more.
+        if live.client.orders[order_id]["status"] == "canceled":
+            _press_ctrl_c()
+            live.engine.stop_asked -= 5
+            _press_ctrl_c()
+        return fetch(order_id, symbol)
+
+    live.client.fetch_order = fetch_order
+    live.now += STEP
+    live.signal = Signal(False, True, 2.0)  # the trend ended: sell
+    sent = _run_until_stopped(monkeypatch, live)
+    assert len(sent) == 1 and "ACTION NEEDED: BTC/USD may have no stop-loss" in sent[0]
+    assert live.client.orders[stop_id]["status"] == "canceled" and not market_orders(live, "sell")
+    assert not live.engine.working
+
+
+def test_a_sale_that_failed_half_way_counts_as_unprotected_until_it_is_sorted_out(live):
+    live.tick(enter=True)
+    fetch = live.client.fetch_order
+
+    def fetch_order(order_id, symbol):
+        if live.client.orders[order_id]["status"] == "canceled":
+            raise ccxt.NetworkError("offline")
+        return fetch(order_id, symbol)
+
+    live.client.fetch_order = fetch_order
+    live.tick(exit=True)  # the stop-loss was cancelled, then the internet dropped
+    assert live.pos and live.engine.unprotected() == [SYM]
+    live.client.fetch_order = fetch
+    live.engine.tick()
+    assert live.pos is None and live.engine.unprotected() == []
+    live.tick(enter=True)  # bought again later, with a new stop-loss
+    assert live.pos.stop_id and live.engine.unprotected() == []
+
+
+def test_ctrl_c_works_without_a_window_to_write_to(live, monkeypatch):
+    def gone(*_a):
+        raise OSError("the window is closed")
+
+    monkeypatch.setattr(engine_module.os, "write", gone)
+    live.engine.working = True
+    assert live.engine.ctrl_c() and live.engine.stop_asked is not None
+
+
+def test_a_round_that_ends_in_a_crash_is_over(paper, monkeypatch):
+    """Or Ctrl+C would wait for a round that never ends."""
+
+    def failed(*_a):
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(paper.engine, "tick", lambda: 1 / 0)
+    monkeypatch.setattr(paper.engine, "_problem", failed)
+    with pytest.raises(sqlite3.OperationalError):
         paper.engine.run()
-    assert rounds == [1]
+    assert not paper.engine.working
+
+
+def test_ctrl_c_is_an_ordinary_way_to_end_any_command(monkeypatch):
+    """start.bat starts the bot again after any ending that it does not know."""
+
+    def interrupted(_cfg, _args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(config, "load", lambda: None)
+    monkeypatch.setattr(cli, "cmd_status", interrupted)
+    monkeypatch.setattr(cli.sys, "argv", ["bot", "status"])
+    cli.main()  # no error, so the exit code is 0
+
+
+def test_start_bat_knows_every_wanted_ending():
+    """After any other exit code it starts the bot again."""
+    lines = (config.ROOT / "start.bat").read_text().splitlines()
+    run = lines.index(r".venv\Scripts\python.exe -m bot run")
+    again = next(i for i, line in enumerate(lines) if line.startswith("echo Bot exited"))
+    assert [line for line in lines[run + 1 : again] if not line.startswith("rem ")] == [
+        "if %errorlevel% equ 0 goto stopped",
+        f"if %errorlevel% equ {cli.EXIT_CONFIG} goto stopped",
+        # What Windows reports for a program that Ctrl+C or Ctrl+Break ended.
+        f"if %errorlevel% equ {0xC000013A - 2**32} goto stopped",
+    ]
 
 
 def test_the_halt_is_announced_once(paper):
@@ -1073,6 +1201,53 @@ def test_bad_settings_stop_start_bat_and_reach_the_user(monkeypatch, capsys):
     assert "Error: symbols is empty" in capsys.readouterr().out
     code, sent = _main(monkeypatch, ["status"], broken)
     assert code == 2 and sent == []  # the user is at the keyboard: no alert
+
+
+def _stopped_by_bad_settings(monkeypatch, replies):
+    """`run` with broken settings and a Telegram that gives `replies`. Returns what happened."""
+    events = []
+
+    def broken():
+        raise config.ConfigError("symbols is empty")
+
+    def call(_self, _method, **_params):
+        events.append("ask Telegram")
+        reply = replies.pop(0) if len(replies) > 1 else replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "T")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setattr(cli.sys, "argv", ["bot", "run"])
+    monkeypatch.setattr(config, "load", broken)
+    monkeypatch.setattr(Telegram, "call", call)
+    monkeypatch.setattr(telegram_module.time, "monotonic", lambda: 1000.0 + 30 * events.count("wait 30"))
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: events.append(f"wait {seconds}"))
+    with pytest.raises(SystemExit) as exit_:
+        cli.main()
+    assert exit_.value.code == cli.EXIT_CONFIG
+    return events
+
+
+def test_bad_settings_wait_for_the_internet_to_tell_the_user(monkeypatch, capsys):
+    """At sign-in the bot may start before the internet is up."""
+    offline = requests.ConnectionError("no route")
+    events = _stopped_by_bad_settings(monkeypatch, [offline, offline, {"ok": True}])
+    assert events == ["ask Telegram", "wait 30", "ask Telegram", "wait 30", "ask Telegram"]
+    assert capsys.readouterr().out.count("Telegram cannot be reached yet") == 1
+    events = _stopped_by_bad_settings(monkeypatch, [offline])
+    assert events.count("ask Telegram") == 10 and events[-1] == "wait 30"  # then it gives up
+
+
+def test_bad_settings_do_not_wait_for_a_telegram_that_says_no(monkeypatch, capsys):
+    """A wrong token or chat id does not get better by waiting."""
+    no = {"ok": False, "error_code": 400, "description": "Bad Request: chat not found"}
+    assert _stopped_by_bad_settings(monkeypatch, [no]) == ["ask Telegram"]
+    assert "cannot be reached" not in capsys.readouterr().out
+    busy = {"ok": False, "error_code": 429, "parameters": {"retry_after": 20}}
+    events = _stopped_by_bad_settings(monkeypatch, [busy, {"ok": True}])
+    assert events == ["ask Telegram", "wait 30", "ask Telegram"]  # "too many requests" passes
 
 
 def test_a_second_copy_ends_quietly(cfg, monkeypatch, capsys):

@@ -7,6 +7,8 @@ if not exist .venv\Scripts\python.exe goto nosetup
 .venv\Scripts\python.exe -m bot run
 if %errorlevel% equ 0 goto stopped
 if %errorlevel% equ 2 goto stopped
+rem Windows' own code for a program that was ended with Ctrl+C or Ctrl+Break.
+if %errorlevel% equ -1073741510 goto stopped
 echo Bot exited unexpectedly. Restarting in 60 seconds. Press Ctrl+C to cancel.
 rem "timeout" refuses to work without a keyboard, so "ping" is the fallback.
 timeout /t 60 /nobreak >nul 2>nul

@@ -38,7 +38,8 @@ several weeks, and only ever fund it with money you can afford to lose.
    ```
 
 `start.bat` restarts the bot if it crashes. Press Ctrl+C to stop it. An order
-that is being placed at that moment is finished first.
+that is being placed at that moment is finished first. If Windows then asks
+"Terminate batch job (Y/N)?", either answer is fine.
 
 ### Running 24/7
 
