@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import tomllib
 from dataclasses import dataclass
@@ -69,10 +70,23 @@ class Config:
         return TIMEFRAMES[self.timeframe] * 1000
 
 
-def load(path: Path = ROOT / "config.toml") -> Config:
-    load_dotenv(ROOT / ".env")
+def _read(path: Path) -> dict:
+    # Some versions of Notepad put an invisible mark at the start: utf-8-sig skips it.
+    return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def load(path: Path | None = None) -> Config:
+    """Settings from config.toml. Anything it leaves out comes from config.default.toml."""
+    path = path or ROOT / "config.toml"
+    load_dotenv(ROOT / ".env", encoding="utf-8-sig")
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        raw = _read(ROOT / "config.default.toml")
+        if path.exists():
+            for key, value in _read(path).items():
+                if isinstance(value, dict) and isinstance(raw.get(key), dict):
+                    raw[key] = {**raw[key], **value}
+                else:
+                    raw[key] = value
         cfg = Config(
             **{
                 **raw,
@@ -81,10 +95,27 @@ def load(path: Path = ROOT / "config.toml") -> Config:
                 "costs": Costs(**raw["costs"]),
             }
         )
-    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError) as e:
+        validate(cfg)
+    except (OSError, ValueError, TypeError) as e:
         raise ConfigError(f"Could not read {path.name}: {e}") from e
-    validate(cfg)
     return cfg
+
+
+def _check_types(section) -> None:
+    for field in dataclasses.fields(section):
+        value = getattr(section, field.name)
+        if dataclasses.is_dataclass(value):
+            _check_types(value)
+        elif field.type == list[str]:
+            ok = isinstance(value, list) and all(isinstance(item, str) for item in value)
+        elif field.type is float:
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        else:
+            ok = isinstance(value, field.type) and not isinstance(value, bool)
+        if not dataclasses.is_dataclass(value) and not ok:
+            kind = {int: "a whole number", float: "a number", str: "text in quotes"}
+            wanted = kind.get(field.type, "a list of pairs in quotes")
+            raise ConfigError(f"{field.name} must be {wanted}, not {value!r}")
 
 
 def validate(cfg: Config) -> None:
@@ -92,6 +123,7 @@ def validate(cfg: Config) -> None:
         if not ok:
             raise ConfigError(message)
 
+    _check_types(cfg)
     need(cfg.mode in ("paper", "live"), 'mode must be "paper" or "live"')
     need(cfg.timeframe in TIMEFRAMES, f"timeframe must be one of {', '.join(TIMEFRAMES)}")
     need(bool(cfg.symbols), "symbols is empty")
@@ -110,6 +142,7 @@ def validate(cfg: Config) -> None:
     s = cfg.strategy
     need(0 < s.fast_ema < s.slow_ema < s.trend_ema, "need fast_ema < slow_ema < trend_ema")
     need(s.rsi_period > 1 and s.atr_period > 1, "rsi_period and atr_period must be above 1")
+    need(0 < s.rsi_max <= 100, "rsi_max must be between 0 and 100")
     need(s.atr_stop > 0, "atr_stop must be above 0")
 
     r = cfg.risk

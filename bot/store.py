@@ -73,6 +73,25 @@ class Store:
                 [(k, str(v)) for k, v in values.items()],
             )
 
+    def raise_peak(self, equity: float) -> None:
+        """One statement, so that a "resume" typed at the same moment is not lost."""
+        with self.db:
+            self.db.execute(
+                "UPDATE meta SET value = ? WHERE key = 'peak' AND CAST(value AS REAL) < ?",
+                (repr(equity), equity),
+            )
+
+    def reset_capital(self, capital: float) -> None:
+        """Start counting again from `capital`. Open positions count at what they cost."""
+        amount = repr(float(capital))
+        with self.db:
+            # One step, so that a trade the running bot books at this moment is not lost.
+            self.db.execute("BEGIN IMMEDIATE")
+            spent = sum(p.cost for p in self.positions().values())
+            values = {"initial": amount, "peak": amount, "day_start": amount, "loss_day": "",
+                      "cash": repr(float(capital) - spent)}
+            self.db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", values.items())
+
     # pending orders
     def pending(self) -> dict[str, str]:
         return dict(self.db.execute("SELECT symbol, note FROM pending"))

@@ -1,7 +1,8 @@
-# Secrets - never commit
+# Your keys and your settings. They stay on your PC.
 .env
+config.toml
 
-# Local state
+# Trade records and logs
 data/
 logs/
 

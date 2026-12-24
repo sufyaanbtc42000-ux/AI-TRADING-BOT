@@ -1,5 +1,6 @@
 import argparse
 import dataclasses
+import errno
 import logging
 import logging.handlers
 import socket
@@ -10,8 +11,8 @@ import ccxt
 import requests
 
 from . import backtest, config
-from .engine import Engine
-from .exchange import LiveBroker, Market, PaperBroker, connect
+from .engine import CLI, DRAWDOWN, SPARE_CANDLES, Engine
+from .exchange import LiveBroker, Market, PaperBroker, connect, free_balance
 from .store import Fill, Store
 from .telegram import Telegram
 from .windows import keep_running
@@ -37,7 +38,30 @@ def setup_logging() -> None:
 
 
 def open_store(cfg: config.Config) -> Store:
-    return Store(config.ROOT / "data" / f"{cfg.mode}.db", cfg.capital)
+    name = f"{cfg.mode}.db"
+    store = Store(config.ROOT / "data" / name, cfg.capital)
+    account = f"{cfg.exchange} in {cfg.quote}"
+    saved = store.get("account")
+    if saved and saved != account:
+        raise config.ConfigError(
+            f"data/{name} holds the records of {saved}, but config.toml now says {account}. "
+            f"Change config.toml back, or rename data/{name} to start new records."
+        )
+    store.set(account=account)
+    before = store.number("initial")
+    if before != cfg.capital:
+        store.reset_capital(cfg.capital)
+        note = (
+            f"Capital changed from {before:,.2f} to {cfg.capital:,.2f} {cfg.quote}. "
+            "Results are counted from the new amount."
+        )
+        print(note)
+        log.info(note)
+    return store
+
+
+class AlreadyRunning(config.ConfigError):
+    pass
 
 
 def single_instance() -> socket.socket:
@@ -45,45 +69,52 @@ def single_instance() -> socket.socket:
     lock = socket.socket()
     try:
         lock.bind(("127.0.0.1", LOCK_PORT))
-    except OSError:
-        raise config.ConfigError("The bot is already running in another window.") from None
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:
+            raise AlreadyRunning("The bot is already running in another window.") from None
+        raise config.ConfigError(f"Cannot use local port {LOCK_PORT}: {e}") from None
     return lock
 
 
-def build(cfg: config.Config) -> Engine:
+def build(cfg: config.Config, telegram: Telegram | None = None) -> Engine:
     client = connect(cfg)
     store = open_store(cfg)
     broker = LiveBroker(client, cfg, store) if cfg.live else PaperBroker(cfg)
-    return Engine(
-        cfg, store, Market(client, cfg), broker, Telegram.from_env(f"[{cfg.mode.upper()}] ")
-    )
+    return Engine(cfg, store, Market(client, cfg), broker, telegram or Telegram())
+
+
+def start(cfg: config.Config, telegram: Telegram) -> Engine:
+    """Keep trying until the bot can start: after a reboot the internet may be slow."""
+    began = time.monotonic()
+    while True:
+        try:
+            engine = build(cfg, telegram)
+            engine.market.check_symbols()
+            return engine
+        except config.ConfigError:
+            raise
+        except Exception as e:
+            log.warning("Cannot start yet, trying again in 30s: %s: %s", type(e).__name__, e)
+            if not isinstance(e, ccxt.OperationFailed) or time.monotonic() - began > 300:
+                telegram.send_once(
+                    "start", f"Bot cannot start, still trying: {type(e).__name__}: {str(e)[:300]}"
+                )
+        telegram.flush()
+        time.sleep(30)
 
 
 def cmd_run(cfg: config.Config, _args) -> None:
     setup_logging()
     lock = single_instance()
     keep_running()
-    engine = build(cfg)
-    if not engine.telegram.configured:
+    telegram = Telegram.from_env(f"[{cfg.mode.upper()}] ")
+    if not telegram.configured:
         log.warning("Telegram is not set up in .env: alerts only go to this window and the log")
     try:
-        # After a reboot the internet may take a while to come up.
-        while True:
-            try:
-                engine.market.check_symbols()
-                break
-            except ccxt.OperationFailed as e:
-                log.warning("Exchange not reachable yet, retrying in 30s: %s", e)
-                time.sleep(30)
-        engine.run()
+        start(cfg, telegram).run()
     except KeyboardInterrupt:
-        engine.telegram.send("Bot stopped by you")
-    except ValueError as e:
-        raise config.ConfigError(str(e)) from e
-    except Exception as e:
-        log.exception("Bot crashed")
-        engine.telegram.send(f"Bot crashed: {type(e).__name__}: {str(e)[:300]}")
-        raise
+        telegram.send("Bot stopped by you")
+        telegram.flush()
     finally:
         lock.close()
 
@@ -102,15 +133,19 @@ def cmd_check(cfg: config.Config, _args) -> None:
 
     client = connect(cfg)
     market = Market(client, cfg)
+    trial: dict[str, tuple[float, float]] = {}  # a typical order size and today's price
 
     def symbol_check(symbol: str) -> str:
         market.check_symbols()
         price = market.price(symbol)
-        count = len(market.candles(symbol, cfg.strategy.warmup))
+        count = len(market.candles(symbol, cfg.strategy.warmup + SPARE_CANDLES))
         if count < cfg.strategy.warmup:
             raise ValueError(f"only {count} of {cfg.strategy.warmup} candles available")
-        if not market.round_qty(symbol, cfg.capital * cfg.risk.max_position / price, price):
+        # A typical trade, valued at a stop-loss 10% below the price.
+        qty = market.round_qty(symbol, cfg.capital * cfg.risk.max_position / price, price * 0.9)
+        if not qty:
             raise ValueError("capital is too small for this exchange's minimum order")
+        trial[symbol] = (qty, price)
         return f"price {price:,.6g}, {count} candles"
 
     def telegram_check() -> str:
@@ -125,10 +160,50 @@ def cmd_check(cfg: config.Config, _args) -> None:
         return "test message sent"
 
     def balance_check() -> str:
-        free = float(client.fetch_balance().get(cfg.quote, {}).get("free") or 0)
-        if free < cfg.capital:
-            raise ValueError(f"{free:.2f} {cfg.quote} free, but capital is {cfg.capital:.2f}")
+        # Once the bot has traded, part of its money is in coins: compare with its cash.
+        started = (config.ROOT / "data" / "live.db").exists()
+        needed = open_store(cfg).number("cash") if started else cfg.capital
+        free = free_balance(client, cfg.quote)
+        if free < needed:
+            raise ValueError(
+                f"{free:.2f} {cfg.quote} free in the account, but the bot counts on {needed:.2f}"
+            )
         return f"{free:.2f} {cfg.quote} free"
+
+    def allowed(action) -> str:
+        """Try something the key must be able to do, without changing anything."""
+        try:
+            action()
+        except ccxt.AuthenticationError as e:  # includes "permission denied"
+            raise ValueError(f"the API key may not do this: {str(e)[:200]}") from e
+        except (ccxt.BadRequest, ccxt.InsufficientFunds, ccxt.InvalidOrder):
+            pass  # refused for another reason, so the permission is there
+        return "allowed"
+
+    def kraken_trial_order() -> None:
+        # "validate" makes Kraken check the order without placing it. As a second
+        # safeguard it is priced far below the market, where it could not fill.
+        symbol = next(iter(trial))
+        qty, price = trial[symbol]
+        low = float(client.price_to_precision(symbol, price / 2))
+        order = client.create_order(symbol, "limit", "buy", qty, low, {"validate": "true"})
+        if order.get("id"):  # should be impossible
+            try:
+                client.cancel_order(order["id"], symbol)
+            except ccxt.BaseError:
+                pass
+            raise ValueError(
+                f"Kraken placed test order {order['id']} and the bot tried to cancel it. "
+                "Check your open orders on Kraken."
+            )
+
+    def binance_permissions() -> str:
+        key = client.sapiGetAccountApiRestrictions()
+        if not key.get("enableSpotAndMarginTrading"):
+            raise ValueError('the API key may not trade. Turn on "Enable Spot & Margin Trading".')
+        if key.get("enableWithdrawals"):
+            raise ValueError("the API key can withdraw money. Turn that off on Binance.")
+        return "can trade, cannot withdraw"
 
     print(f"Mode: {cfg.mode}, exchange: {cfg.exchange}")
     for symbol in cfg.symbols:
@@ -136,6 +211,17 @@ def cmd_check(cfg: config.Config, _args) -> None:
     step("Telegram", telegram_check)
     if cfg.live:
         step("API key", balance_check)
+    if cfg.live and cfg.exchange == "binance":
+        step("Key permissions", binance_permissions)
+    elif cfg.live:
+        first = cfg.symbols[0]
+        step("Reading open orders", lambda: allowed(lambda: client.fetch_open_orders(first)))
+        step(
+            "Reading closed orders",
+            lambda: allowed(lambda: client.fetch_closed_orders(first, limit=1)),
+        )
+        if trial:
+            step("Placing orders", lambda: allowed(kraken_trial_order))
     sys.exit(0 if ok else 1)
 
 
@@ -150,13 +236,21 @@ def cmd_status(cfg: config.Config, _args) -> None:
 
 
 def cmd_pause(cfg: config.Config, _args) -> None:
-    open_store(cfg).set(halted="paused by you")
-    print("New buys are off. Open positions are still managed.")
+    store = open_store(cfg)
+    if store.get("halted"):
+        print(f"New buys are already off: {store.get('halted')}")
+    else:
+        store.set(halted="paused by you")
+        print("New buys are off. Open positions are still managed.")
 
 
 def cmd_resume(cfg: config.Config, _args) -> None:
-    # Peak restarts at the next equity reading, or the drawdown halt would return.
-    open_store(cfg).set(halted="", peak="0.0")
+    store = open_store(cfg)
+    if store.get("halted") == DRAWDOWN:
+        # The peak restarts at the next equity reading, or the halt would return at once.
+        store.set(halted="", peak="0.0")
+    else:
+        store.set(halted="")
     print("New buys are on again.")
 
 
@@ -168,6 +262,9 @@ def cmd_resolve(cfg: config.Config, args) -> None:
         return
     print(f"Frozen because: {note}")
     pos = store.positions().get(args.symbol)
+    if args.sold_at or (args.not_held and not pos):
+        # The frozen order may have acted on the current signal: do not act on it twice.
+        store.set(**{f"candle:{args.symbol}": Engine.last_closed(cfg)})
     if pos and args.sold_at:
         gross = pos.qty * args.sold_at
         pnl = store.close_position(
@@ -213,6 +310,15 @@ def cmd_backtest(cfg: config.Config, args) -> None:
     print("Past results do not predict future results.")
 
 
+def cmd_stopped(_cfg, _args) -> None:
+    """For update.bat: files must not change underneath a running bot."""
+    try:
+        single_instance().close()
+    except AlreadyRunning:
+        print("The bot is running. Stop it first: press Ctrl+C in its window, then try again.")
+        sys.exit(1)
+
+
 def cmd_telegram_id(_cfg: config.Config, _args) -> None:
     telegram = Telegram.from_env()
     if not telegram.token:
@@ -225,7 +331,7 @@ def cmd_telegram_id(_cfg: config.Config, _args) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="python -m bot")
+    parser = argparse.ArgumentParser(prog=CLI)
     commands = parser.add_subparsers(dest="command", required=True)
 
     def add(name: str, func, text: str):
@@ -239,6 +345,7 @@ def main() -> None:
     add("pause", cmd_pause, "stop opening new trades")
     add("resume", cmd_resume, "allow new trades again")
     add("telegram-id", cmd_telegram_id, "find your Telegram chat id")
+    add("stopped", cmd_stopped, "check that the bot is not running")
     sub = add("resolve", cmd_resolve, "unfreeze a symbol after checking the exchange")
     sub.add_argument("symbol")
     choice = sub.add_mutually_exclusive_group()
@@ -252,9 +359,13 @@ def main() -> None:
 
     args = parser.parse_args()
     try:
-        args.func(config.load(), args)
+        args.func(None if args.func is cmd_stopped else config.load(), args)
     except config.ConfigError as e:
         print(f"Error: {e}")
+        if args.func is cmd_run and not isinstance(e, AlreadyRunning):  # nobody may be watching
+            telegram = Telegram.from_env()
+            telegram.send(f"Bot stopped and will not restart by itself: {e}")
+            telegram.flush()
         sys.exit(EXIT_CONFIG)
     except requests.RequestException as e:
         print(f"Error: Telegram is unreachable ({type(e).__name__})")

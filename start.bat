@@ -1,19 +1,22 @@
 @echo off
 title AI Trading Bot
 cd /d "%~dp0"
-if not exist .venv\Scripts\python.exe (
-    echo Run setup.bat first.
-    pause
-    exit /b 1
-)
+if not exist .venv\Scripts\python.exe goto nosetup
 
 :loop
 .venv\Scripts\python.exe -m bot run
 if %errorlevel% equ 0 goto stopped
 if %errorlevel% equ 2 goto stopped
 echo Bot exited unexpectedly. Restarting in 60 seconds. Press Ctrl+C to cancel.
-timeout /t 60 /nobreak >nul
+rem "timeout" refuses to work without a keyboard, so "ping" is the fallback.
+timeout /t 60 /nobreak >nul 2>nul
+if errorlevel 1 ping -n 61 127.0.0.1 >nul
 goto loop
+
+:nosetup
+echo Run setup.bat first.
+pause
+exit /b 1
 
 :stopped
 echo Bot stopped.

@@ -19,6 +19,9 @@ several weeks, and only ever fund it with money you can afford to lose.
    setup.bat
    ```
 
+   This creates two files that stay on your PC and are never pushed to GitHub:
+   `.env` for your keys and `config.toml` for your settings.
+
 3. Create the Telegram bot: message **@BotFather**, send `/newbot`, and copy the
    token into `.env` as `TELEGRAM_BOT_TOKEN`. Send your new bot any message, then
    run the command below and copy the line it prints into `.env`.
@@ -42,8 +45,8 @@ several weeks, and only ever fund it with money you can afford to lose.
   After a reboot (such as a Windows update) it waits until you sign in.
 - The bot stops Windows from sleeping when idle. A laptop lid, a power cut or
   choosing Sleep yourself still stops it.
-- Positions and history are kept in `data/`, so a restart carries on where it
-  left off.
+- Trade records are kept in `data/`, so a restart carries on where it left off.
+  Back that folder up if the records matter to you.
 
 ## Commands
 
@@ -75,23 +78,36 @@ A stop-loss is a market order. In a fast fall it can fill below its price.
 ## Going live
 
 1. Create an API key on Kraken or Binance that can **trade but not withdraw**,
-   and limit it to your home IP address if you can. Put it in `.env`.
-2. Set `capital` in `config.toml` to the most the bot may use, `fee` to your real
-   fee, and `mode = "live"`.
+   and put it in `.env`. It needs these permissions and no others:
+   - Kraken: Query funds, Query open orders & trades, Query closed orders &
+     trades, Create & modify orders, Cancel & close orders.
+   - Binance: Enable Reading, Enable Spot & Margin Trading.
+2. In `config.toml`, set `capital` to the most the bot may use, `fee` to your
+   real fee, and `mode = "live"`. Keep at least that much of the quote currency
+   (such as USD) free in the account.
 3. Set `I_ACCEPT_LIVE_TRADING_RISK=yes` in `.env`.
-4. Run `check`, then start with a small amount and compare the first trades with
-   your exchange account.
+4. Run `check`. It tests each permission without placing an order. Then start
+   with a small amount and compare the first trades with your exchange account.
+
+If you limit the key to your home IP address, the bot stops working when your
+internet provider changes that address. It tells you on Telegram when that happens.
 
 Live stop-losses rest on the exchange, so they still work if your PC or internet
-goes down. Avoid trading the same coins by hand in the same account.
+goes down. The bot only sells coins that it bought itself. Do not cancel its
+stop orders or sell its coins by hand: its records would no longer match your
+account.
 
 If the connection drops while an order is being sent, the bot cannot know whether
 it went through. It freezes that pair and tells you on Telegram instead of risking
-a double order. Check your exchange, then run `resolve` and follow its
-instructions.
+a double order. A frozen pair may have no stop-loss, so check your exchange soon,
+then run `resolve` and follow its instructions.
 
-## Development
+## Updating
 
-`.env`, `data/` and `logs/` are ignored by git, so keys and trade history are not
-pushed. Run `update.bat` to get the latest code from GitHub, and
-`.venv\Scripts\python -m pytest` to run the tests.
+Stop the bot with Ctrl+C, run `update.bat`, then run `start.bat` again. It gets
+the latest code from the `main` branch on GitHub. Your `.env`, `config.toml`,
+`data/` and `logs/` are not touched. New settings appear in `config.default.toml`:
+copy any you want to change into your `config.toml`.
+
+To check the code yourself, run `.venv\Scripts\python -m pytest`. The tests use
+a simulated exchange and never touch your keys or the internet.

@@ -1,12 +1,15 @@
 import dataclasses
+import json
 import math
 import random
 import sqlite3
+import time
 
 import ccxt
 import pytest
 import requests
 
+from bot import __main__ as cli
 from bot import backtest, config, engine as engine_module, exchange as exchange_module
 from bot.engine import Engine
 from bot.exchange import LiveBroker, Market, PaperBroker, Rejected, Unknown
@@ -18,11 +21,12 @@ STEP = 14_400_000
 SYM = "BTC/USD"
 
 
+DEFAULTS = config.ROOT / "config.default.toml"
+
+
 @pytest.fixture
-def cfg():
-    base = config.load(config.ROOT / "config.toml")
-    return dataclasses.replace(base, mode="paper", exchange="kraken", symbols=[SYM], timeframe="4h",
-                               capital=1000.0)
+def cfg(defaults):
+    return dataclasses.replace(defaults, symbols=[SYM])
 
 
 @pytest.fixture(autouse=True)
@@ -110,8 +114,9 @@ class Rig:
         self.engine = Engine(self.cfg, self.store, self.market, broker, self.telegram)
         self.now = 10_000 * STEP
         self.signal = Signal(False, False, 2.0)
-        self.engine._now_ms = lambda: self.now
+        monkeypatch.setattr(Engine, "_now_ms", staticmethod(lambda: self.now))
         self.market.candles = lambda _s, n: [[self.now - STEP - self.now % STEP]] * n
+        self.market.refresh = lambda: None
         monkeypatch.setattr(engine_module, "signals", lambda _c, _s: [self.signal])
 
     def tick(self, enter=False, exit=False, price=None):
@@ -228,7 +233,189 @@ def test_paper_stop(cfg, monkeypatch):
     rig = Rig(cfg, False, monkeypatch)
     rig.tick(enter=True)
     rig.tick(price=94)
-    assert rig.pos is None and "stop-loss hit" in rig.messages[-1]
+    assert rig.pos is None and any("stop-loss hit" in m for m in rig.messages)
+
+
+def test_changed_capital_restarts_the_accounts(cfg, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    store = cli.open_store(cfg)
+    store.open_position(SYM, Fill(2.0, 200.0, 0.8), 95.0)
+    store.db.close()
+    assert "Capital changed" not in capsys.readouterr().out
+
+    bigger = dataclasses.replace(cfg, capital=2500.0)
+    store = cli.open_store(bigger)
+    assert "Capital changed from 1,000.00 to 2,500.00 USD" in capsys.readouterr().out
+    assert store.number("cash") == pytest.approx(2500 - 200.8)
+    assert [store.number(k) for k in ("initial", "peak", "day_start")] == [2500.0] * 3
+    store.db.close()
+    cli.open_store(bigger).db.close()
+    assert "Capital changed" not in capsys.readouterr().out
+
+
+def test_daily_loss_limit_stays_on_after_the_price_bounces(rig):
+    rig.engine.tick()
+    rig.store.set(cash="960.0")
+    rig.engine.tick()
+    rig.store.set(cash="990.0")  # most of the loss is recovered
+    rig.tick(enter=True)
+    assert rig.pos is None and "daily loss" in rig.messages[-1]
+    rig.now += 86_400_000
+    rig.tick(enter=True)
+    assert rig.pos
+
+
+def test_stop_filled_while_the_pc_was_off_is_booked_before_the_limits(live):
+    live.tick(enter=True)
+    live.client.fill(live.pos.stop_id, 95)  # the PC is off; the price then recovers
+    live.now += 3 * 86_400_000
+    live.tick(price=140)
+    assert live.pos is None
+    # Not counted: 2 coins at 140 that were already sold at 95.
+    assert live.store.number("peak") == pytest.approx(1000)
+    assert live.store.number("day_start") == pytest.approx(live.store.number("cash"))
+    assert live.store.number("cash") < 995
+
+
+def test_frozen_alert_gives_a_command_that_works_from_the_project_folder(live):
+    live.client.fail_create = lambda side, _p: ccxt.RequestTimeout("lost")
+    live.tick(enter=True)
+    assert f"{engine_module.CLI} resolve {SYM}" in live.messages[-1]
+
+
+def test_halt_alert_gives_a_command_that_works_from_the_project_folder(rig):
+    rig.engine.tick()
+    rig.store.set(cash="800.0")
+    rig.now += 86_400_000
+    rig.engine.tick()
+    assert any(f"{engine_module.CLI} resume" in m for m in rig.messages)
+    assert engine_module.CLI.startswith(".venv")
+
+
+def test_start_message_values_positions_at_todays_price(rig, monkeypatch):
+    rig.tick(enter=True)
+    rig.engine.prices.clear()  # as after a restart
+    rig.client.last = 150.0
+    rig.messages.clear()
+    monkeypatch.setattr(rig.engine, "tick", lambda: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        rig.engine.run()
+    assert "now 150" in rig.messages[0] and "Equity 1,09" in rig.messages[0]
+
+
+def test_no_new_candle_from_the_exchange_is_reported(rig):
+    rig.tick()
+    rig.messages.clear()
+    stale = [[rig.now - 2 * STEP]] * 600
+    rig.market.candles = lambda _s, _n: stale
+    rig.now += STEP + 5 * 60_000
+    rig.engine.tick()
+    assert not any("no new" in m for m in rig.messages)  # five minutes late is normal
+    rig.now += 15 * 60_000
+    rig.engine.tick()
+    rig.engine.tick()
+    late = [m for m in rig.messages if "no new 4h candle" in m]
+    assert len(late) == 1
+
+
+def test_pause_survives_resume_of_nothing_and_drawdown_resume_resets_peak(rig, monkeypatch):
+    monkeypatch.setattr(cli, "open_store", lambda _cfg: rig.store)
+    rig.engine.tick()
+    cli.cmd_pause(rig.cfg, None)
+    rig.tick(enter=True)
+    assert rig.pos is None and "paused by you" in rig.messages[-1]
+    peak = rig.store.number("peak")
+    cli.cmd_resume(rig.cfg, None)
+    assert rig.store.number("peak") == peak  # a pause is not a drawdown: keep the peak
+    rig.tick(enter=True)
+    assert rig.pos
+
+
+def test_pause_does_not_hide_a_drawdown_halt(rig, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "open_store", lambda _cfg: rig.store)
+    rig.store.set(halted=engine_module.DRAWDOWN)
+    cli.cmd_pause(rig.cfg, None)
+    assert rig.store.get("halted") == engine_module.DRAWDOWN
+    assert "already off" in capsys.readouterr().out
+
+
+def test_resume_typed_during_a_loop_is_not_undone(rig):
+    """The loop reads "halted" before it touches the peak, and never lowers the peak."""
+    rig.engine.tick()
+    rig.store.set(halted=engine_module.DRAWDOWN, cash="800.0")
+    real = rig.store.raise_peak
+
+    def resume_in_the_middle(equity):
+        rig.store.set(halted="", peak="0.0")  # what "resume" does
+        real(equity)
+
+    rig.store.raise_peak = resume_in_the_middle
+    rig.engine.tick()
+    assert rig.store.get("halted") == "" and rig.store.number("peak") == 800
+
+
+def test_one_bad_minute_does_not_end_the_bot(rig, monkeypatch):
+    calls = []
+
+    def tick():
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(rig.engine, "tick", tick)
+    monkeypatch.setattr(engine_module.time, "sleep", lambda _s: None)
+    with pytest.raises(KeyboardInterrupt):
+        rig.engine.run()
+    assert len(calls) == 3 and any("database is locked" in m for m in rig.messages)
+
+
+def test_outage_is_reported_then_repeated_every_six_hours_then_recovery(rig, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock[0])
+    from bot import telegram as telegram_module
+
+    monkeypatch.setattr(telegram_module.time, "monotonic", lambda: clock[0])
+    rig.telegram.send_once = lambda key, text, every=6 * 3600: Telegram.send_once(
+        rig.telegram, key, text, every
+    )
+    rig.tick(enter=True)
+    rig.store.set_stop(SYM, None)
+    rig.client.last = ccxt.ExchangeNotAvailable("maintenance")
+    rig.messages.clear()
+    for _ in range(12):
+        clock[0] += 60
+        rig.engine.tick()
+    assert len(rig.messages) == 1 and "maintenance" in rig.messages[0]
+    assert f"No stop-loss in place right now: {SYM}" in rig.messages[0]
+    clock[0] += 6 * 3600
+    rig.engine.tick()
+    assert len(rig.messages) == 2 and "minutes. Still retrying" in rig.messages[1]
+    rig.client.last = 100.0
+    rig.engine.tick()
+    rig.engine.tick()
+    assert len(rig.messages) == 3 and "working again" in rig.messages[2]
+
+
+def test_account_calls_failing_while_prices_work_is_an_outage_too(live, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock[0])
+    live.tick(enter=True)
+    live.messages.clear()
+    live.client.fetch_order = lambda *_a: (_ for _ in ()).throw(ccxt.InvalidNonce("clock"))
+    for _ in range(7):
+        clock[0] += 60
+        live.engine.tick()
+    assert len(live.messages) == 1 and "clock" in live.messages[0]
+
+
+def test_a_position_whose_pair_left_the_config_is_still_managed(rig):
+    rig.tick(enter=True)
+    rig.engine.cfg = dataclasses.replace(rig.cfg, symbols=["ETH/USD"])
+    rig.client.fetch_ticker = lambda s: {"last": 100.0 if s == SYM else None}
+    rig.tick(exit=True)
+    assert rig.pos is None and rig.store.trade_stats()[0] == 1
 
 
 # Live order safety ------------------------------------------------------
@@ -284,6 +471,39 @@ def test_rejected_buy_leaves_nothing_behind(live):
     assert live.store.number("cash") == 1000
 
 
+def test_stop_refused_while_coins_settle_is_retried_before_selling(live, monkeypatch):
+    monkeypatch.setattr(engine_module.time, "sleep", lambda _s: None)
+    refusals = [ccxt.InsufficientFunds("not settled"), ccxt.InsufficientFunds("not settled")]
+    live.client.fail_create = lambda _side, params: refusals.pop() if params and refusals else None
+    live.tick(enter=True)
+    assert live.pos and live.client.orders[live.pos.stop_id]["status"] == "open"
+    assert live.store.trade_stats()[0] == 0
+
+
+def test_busy_exchange_is_retried_next_loop_without_freezing(live):
+    live.client.fail_create = lambda _side, _params: ccxt.DDoSProtection("slow down")
+    live.tick(enter=True)
+    assert live.pos is None and not live.store.pending()
+    live.client.fail_create = None
+    live.engine.tick()  # same candle, same signal
+    assert live.pos and live.pos.stop_id
+
+
+def test_resolve_after_a_lost_buy_does_not_buy_again_on_the_same_signal(live, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "open_store", lambda _cfg: live.store)
+    live.client.fail_create = lambda side, _p: ccxt.RequestTimeout("lost") if side == "buy" else None
+    live.tick(enter=True)
+    assert SYM in live.store.pending()
+    live.client.fail_create = None
+    answer = {"symbol": SYM, "sold_at": None, "still_held": False, "not_held": True}
+    cli.cmd_resolve(live.cfg, type("Args", (), answer))
+    sent = len(live.client.sent)
+    live.engine.tick()
+    assert not live.store.pending() and len(live.client.sent) == sent
+    live.tick(enter=True)  # the next candle may trade again
+    assert live.pos
+
+
 def test_cancelled_stop_is_replaced(live):
     live.tick(enter=True)
     old = live.pos.stop_id
@@ -291,6 +511,35 @@ def test_cancelled_stop_is_replaced(live):
     live.engine.tick()
     assert live.pos.stop_id != old
     assert live.client.orders[live.pos.stop_id]["status"] == "open"
+
+
+def test_auto_earn_balance_counts_as_free_money(live):
+    live.client.fetch_balance = lambda: {"USD": {"free": 10.0}, "USD.F": {"free": 990.5}}
+    assert exchange_module.free_balance(live.client, "USD") == pytest.approx(1000.5)
+    live.client.fetch_balance = lambda: {"USD": {"free": 10.0}}
+    assert exchange_module.free_balance(live.client, "USD") == 10
+
+
+def test_too_small_to_sell_again_is_not_bought(cfg):
+    """Binance takes its fee in coins, which can leave less than its minimum order."""
+
+    class Tiny:
+        def load_markets(self):
+            pass
+
+        def market(self, _s):
+            return {"limits": {"amount": {"min": 0.00001}, "cost": {"min": 5}}}
+
+        def amount_to_precision(self, _s, qty):
+            floored = math.floor(qty * 1e5 + 1e-9) / 1e5
+            if not floored:
+                raise ccxt.InvalidOrder("zero")
+            return f"{floored:.5f}"
+
+    market = Market(Tiny(), dataclasses.replace(cfg, costs=config.Costs(fee=0.001, slippage=0)))
+    assert market.round_qty("BTC/USDT", 0.00005, 120_000) == 0  # 6 USDT, 0.00004 left: 4.80
+    assert market.round_qty("BTC/USDT", 0.00007, 120_000) == 0.00007  # 0.00006 left: 7.20
+    assert market.round_qty("BTC/USDT", 0.000001, 120_000) == 0
 
 
 def test_base_currency_fee_reduces_holding(live):
@@ -351,6 +600,230 @@ def test_ccxt_builds_the_right_orders(name, symbol, cfg, monkeypatch):
     assert "=market" in sent[-1].lower() and "95000" not in sent[-1]
 
 
+RAW_ERRORS = [
+    # exchange, http status, body, what the bot must conclude
+    ("kraken", 200, '{"error":["EOrder:Insufficient funds"]}', "refused"),
+    ("kraken", 200, '{"error":["EOrder:Orders limit exceeded"]}', "refused"),
+    ("kraken", 200, '{"error":["EGeneral:Invalid arguments:volume minimum not met"]}', "refused"),
+    ("kraken", 200, '{"error":["EGeneral:Permission denied"]}', "refused"),
+    ("kraken", 200, '{"error":["EAPI:Invalid key"]}', "refused"),
+    ("kraken", 200, '{"error":["EService:Market in cancel_only mode"]}', "busy"),
+    ("kraken", 200, '{"error":["EAPI:Rate limit exceeded"]}', "busy"),
+    ("kraken", 200, '{"error":["EAPI:Invalid nonce"]}', "busy"),
+    ("kraken", 200, '{"error":["EService:Unavailable"]}', "unknown"),
+    ("kraken", 200, '{"error":["EService:Timeout"]}', "unknown"),
+    ("kraken", 200, '{"error":["EService:Deadline elapsed"]}', "unknown"),
+    ("kraken", 200, '{"error":["EGeneral:Internal error"]}', "unknown"),
+    ("kraken", 200, '{"error":["ESomething:Never seen before"]}', "unknown"),
+    ("kraken", 502, "<html>Bad Gateway</html>", "unknown"),
+    ("kraken", 504, "<html>Gateway Timeout</html>", "unknown"),
+    ("binance", 400, '{"code":-2010,"msg":"Account has insufficient balance for requested action."}', "refused"),
+    ("binance", 400, '{"code":-1013,"msg":"Filter failure: NOTIONAL"}', "refused"),
+    ("binance", 400, '{"code":-1013,"msg":"Filter failure: LOT_SIZE"}', "refused"),
+    ("binance", 400, '{"code":-2010,"msg":"Stop price would trigger immediately."}', "refused"),
+    ("binance", 401, '{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}', "refused"),
+    ("binance", 400, '{"code":-1021,"msg":"Timestamp for this request is outside of the recvWindow."}', "busy"),
+    ("binance", 429, '{"code":-1003,"msg":"Too many requests."}', "busy"),
+    ("binance", 418, '{"code":-1003,"msg":"IP banned."}', "busy"),
+    ("binance", 503, '{"code":-1008,"msg":"Server is currently overloaded."}', "unknown"),
+    ("binance", 400, '{"code":-1007,"msg":"Timeout waiting for response from backend server. Send status unknown; execution status unknown."}', "unknown"),
+    ("binance", 400, '{"code":-1006,"msg":"An unexpected response was received from the message bus. Execution status unknown."}', "unknown"),
+    ("binance", 500, '{"code":-1000,"msg":"An unknown error occurred while processing the request."}', "unknown"),
+    ("binance", 502, "<html>Bad Gateway</html>", "unknown"),
+]
+
+
+@pytest.mark.parametrize("name,status,body,expected", RAW_ERRORS)
+def test_only_a_clear_refusal_counts_as_not_executed(name, status, body, expected, cfg):
+    symbol = "BTC/USD" if name == "kraken" else "BTC/USDT"
+    cfg = dataclasses.replace(cfg, symbols=[symbol])
+    client = offline(name, cfg, symbol, {"orderTypes": ["MARKET", "STOP_LOSS"]})
+
+    reply = requests.Response()
+    reply.status_code, reply._content, reply.reason = status, body.encode(), "reason"
+    client.session.request = lambda *_a, **_k: reply
+    store = Store(":memory:", 1000)
+    broker = LiveBroker(client, cfg, store)
+    pos = store.open_position(symbol, Fill(0.01, 1000.0, 1.0), 95000.0)
+    try:
+        broker.place_stop(pos)
+        outcome = "sent"
+    except Rejected:
+        outcome = "refused"
+    except Unknown:
+        outcome = "unknown"
+    except exchange_module.BUSY:
+        outcome = "busy"
+    assert outcome == expected
+    # Only an unclear answer freezes the pair. The others are safe to try again.
+    assert bool(store.pending()) == (expected == "unknown")
+
+
+def test_orders_ask_kraken_for_fees_in_quote_currency(cfg, monkeypatch):
+    client = offline("kraken", cfg, SYM, {})
+    bodies = []
+
+    def capture(url, method="GET", headers=None, body=None):
+        bodies.append(body)
+        raise ccxt.RequestTimeout("captured")
+
+    monkeypatch.setattr(client, "fetch", capture)
+    store = Store(":memory:", 1000)
+    broker = LiveBroker(client, cfg, store)
+    pos = store.open_position(SYM, Fill(0.01, 1000.0, 1.0), 95000.0)
+    for action in (lambda: broker.place_stop(pos), lambda: broker._submit(SYM, "buy", 0.01, None, {})):
+        with pytest.raises(Unknown):
+            action()
+        assert "oflags=fciq" in bodies[-1]
+
+
+class Site:
+    """Answers HTTP requests the way an exchange's servers do, and records them."""
+
+    def __init__(self, client, replies):
+        self.replies = replies
+        self.asked = []
+        client.session.request = self.request
+
+    def request(self, method, url, data=None, **_kwargs):
+        path, _, query = url.split("://")[1].partition("/")[2].partition("?")
+        body = data.decode() if isinstance(data, bytes) else data
+        self.asked.append((f"/{path}", body or query))
+        answer = self.replies[f"/{path}"]
+        reply = requests.Response()
+        reply.status_code, reply.reason = 200, "OK"
+        reply._content = json.dumps(answer(query) if callable(answer) else answer).encode()
+        return reply
+
+
+def run_check(cfg, client, tmp_path, monkeypatch, capsys, spent=0.0):
+    monkeypatch.setattr(cli, "connect", lambda _cfg: client)
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setattr(Telegram, "call", lambda *_a, **_k: {"ok": True})
+    if spent:
+        store = cli.open_store(cfg)
+        store.open_position(cfg.symbols[0], Fill(1.0, spent, 0.0), 1.0)
+        store.db.close()
+    with pytest.raises(SystemExit) as exit_:
+        cli.cmd_check(cfg, None)
+    return exit_.value.code, capsys.readouterr().out
+
+
+def kraken_site(cfg, **changes):
+    client = offline("kraken", cfg, SYM, {})
+    client.currencies_by_id = {"ZUSD": {"id": "ZUSD", "code": "USD"}}
+    now = int(time.time())
+    return client, Site(client, {
+        "/0/public/Ticker": {"error": [], "result": {"BTCUSD": {"c": ["100.0", "1"]}}},
+        "/0/public/OHLC": lambda query: {"error": [], "result": {"BTCUSD": [
+            [t, "100", "101", "99", "100", "100", "1", 5]
+            for t in range(now - now % 14400 - 700 * 14400, now, 14400)
+        ]}},
+        "/0/private/BalanceEx": {"error": [], "result": {"ZUSD": {"balance": "850", "hold_trade": "0"}}},
+        "/0/private/OpenOrders": {"error": [], "result": {"open": {}}},
+        "/0/private/ClosedOrders": {"error": [], "result": {"closed": {}, "count": 0}},
+        "/0/private/AddOrder": {"error": [], "result": {"descr": {"order": "buy 2.5 BTCUSD"}}},
+        "/0/private/CancelOrder": {"error": [], "result": {"count": 1}},
+    } | changes)
+
+
+def test_check_tries_every_kraken_permission_and_places_no_order(cfg, tmp_path, monkeypatch, capsys):
+    live_cfg = dataclasses.replace(cfg, mode="live")
+    client, site = kraken_site(live_cfg)
+    # The bot has already spent 200 of its 1000, so 850 free is plenty.
+    code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys, spent=200.0)
+    assert code == 0 and "FAIL" not in out, out
+    assert "OK    API key: 850.00 USD free" in out
+    for name in ("Reading open orders", "Reading closed orders", "Placing orders"):
+        assert f"OK    {name}: allowed" in out
+    orders = [body for path, body in site.asked if path == "/0/private/AddOrder"]
+    assert len(orders) == 1
+    # Kraken only checks it ("validate"), and at half the price it could not fill anyway.
+    assert "validate=true" in orders[0] and "ordertype=limit" in orders[0]
+    assert "price=50" in orders[0] and "type=buy" in orders[0]
+
+
+def test_check_names_the_kraken_permission_that_is_missing(cfg, tmp_path, monkeypatch, capsys):
+    live_cfg = dataclasses.replace(cfg, mode="live")
+    denied = {"error": ["EGeneral:Permission denied"]}
+    client, _site = kraken_site(
+        live_cfg, **{"/0/private/ClosedOrders": denied, "/0/private/AddOrder": denied}
+    )
+    code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys)
+    assert code == 1
+    assert "OK    Reading open orders" in out
+    assert "FAIL  Reading closed orders: the API key may not do this" in out
+    assert "FAIL  Placing orders: the API key may not do this" in out
+    assert "FAIL  API key: 850.00 USD free in the account, but the bot counts on 1000.00" in out
+
+
+def test_check_says_so_if_kraken_ever_placed_the_trial_order(cfg, tmp_path, monkeypatch, capsys):
+    live_cfg = dataclasses.replace(cfg, mode="live")
+    placed = {"error": [], "result": {"descr": {"order": "buy"}, "txid": ["OAAAAA-BBBBB-CCCCCC"]}}
+    client, site = kraken_site(live_cfg, **{"/0/private/AddOrder": placed})
+    code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys, spent=200.0)
+    assert code == 1 and "FAIL  Placing orders: Kraken placed test order OAAAAA-BBBBB-CCCCCC" in out
+    assert ("/0/private/CancelOrder", ) == tuple(p for p, _b in site.asked if "Cancel" in p)
+
+
+@pytest.mark.parametrize("key,expected", [
+    ({"enableSpotAndMarginTrading": True, "enableWithdrawals": False}, "OK    Key permissions"),
+    ({"enableSpotAndMarginTrading": False, "enableWithdrawals": False}, "the API key may not trade"),
+    ({"enableSpotAndMarginTrading": True, "enableWithdrawals": True}, "can withdraw money"),
+])
+def test_check_reads_what_a_binance_key_may_do(key, expected, cfg, tmp_path, monkeypatch, capsys):
+    live_cfg = dataclasses.replace(cfg, mode="live", exchange="binance", symbols=["BTC/USDT"])
+    client = offline("binance", live_cfg, "BTC/USDT", {})
+    now = int(time.time() * 1000)
+    site = Site(client, {
+        "/api/v3/ticker/24hr": {"symbol": "BTCUSDT", "lastPrice": "100.0"},
+        "/api/v3/klines": lambda query: [
+            [t, "100", "101", "99", "100", "1", t + STEP - 1, "100", 5, "0", "0", "0"]
+            for t in range(now - now % STEP - 700 * STEP, now, STEP)
+        ],
+        "/api/v3/account": {"balances": [{"asset": "USDT", "free": "1200.5", "locked": "0"}]},
+        "/sapi/v1/account/apiRestrictions": {"ipRestrict": False, "enableReading": True} | key,
+    })
+    code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys)
+    assert expected in out and (code == 0) == expected.startswith("OK"), out
+    assert "OK    API key: 1200.50 USDT free" in out
+    assert not [path for path, _b in site.asked if "order" in path.lower()]  # nothing is sent
+
+
+def test_binance_requests_follow_the_exchange_clock_when_the_pc_clock_is_wrong(cfg, monkeypatch):
+    monkeypatch.setenv("EXCHANGE_API_KEY", "k")
+    monkeypatch.setenv("EXCHANGE_API_SECRET", "s")
+    live_cfg = dataclasses.replace(cfg, mode="live", exchange="binance", symbols=["BTC/USDT"])
+    client = exchange_module.connect(live_cfg)
+    ahead = 4000  # the PC clock is four seconds fast
+    urls = []
+
+    def fetch(url, method="GET", headers=None, body=None):
+        urls.append(url)
+        if "/time" in url:
+            return {"serverTime": client.milliseconds() - ahead}
+        if "exchangeInfo" in url:
+            return {"symbols": []}
+        raise ccxt.RequestTimeout("captured")
+
+    monkeypatch.setattr(client, "fetch", fetch)
+    client.load_markets()
+    assert all("api.binance.com/api/v3" in u for u in urls), urls  # spot only, nothing signed
+    with pytest.raises(ccxt.RequestTimeout):
+        client.privateGetAccount()
+    stamp = int(urls[-1].split("timestamp=")[1].split("&")[0])
+    assert -500 < stamp - (client.milliseconds() - ahead) < 500
+
+
+def test_impossible_fee_is_replaced_by_an_estimate(live):
+    order = {"side": "sell", "filled": 1.0, "cost": 100.0, "fees": [{"cost": 40.0, "currency": "USD"}]}
+    assert live.engine.broker._fill(order, SYM) == Fill(1.0, 100.0, pytest.approx(0.4))
+    order = {"side": "buy", "filled": 1.0, "cost": 100.0, "fees": [{"cost": 0.5, "currency": "BTC"}]}
+    assert live.engine.broker._fill(order, SYM) == Fill(1.0, 100.0, pytest.approx(0.4))
+
+
 # Storage, config, Telegram, market data ---------------------------------
 
 
@@ -374,6 +847,69 @@ def test_failed_close_changes_nothing():
     assert store.positions() and store.number("cash") == 899
 
 
+def test_ledger_refuses_another_exchange_or_currency(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    cli.open_store(cfg).db.close()
+    cli.open_store(cfg).db.close()
+    for other in (
+        dataclasses.replace(cfg, exchange="binance"),
+        dataclasses.replace(cfg, symbols=["BTC/EUR"]),
+    ):
+        with pytest.raises(config.ConfigError, match="rename data/paper.db"):
+            cli.open_store(other)
+    cli.open_store(dataclasses.replace(cfg, symbols=["ETH/USD"])).db.close()
+
+
+def test_your_config_overrides_the_defaults_and_may_leave_things_out(tmp_path, defaults):
+    path = tmp_path / "config.toml"
+    path.write_text('capital = 250\nsymbols = ["SOL/USD"]\n[risk]\nmax_drawdown = 0.1\n')
+    mine = config.load(path)
+    assert (mine.capital, mine.symbols, mine.risk.max_drawdown) == (250, ["SOL/USD"], 0.1)
+    assert mine.risk.risk_per_trade == defaults.risk.risk_per_trade
+    assert mine.strategy == defaults.strategy and mine.mode == "paper"
+
+
+def test_broken_config_gives_a_plain_message(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("this is not toml")
+    with pytest.raises(config.ConfigError, match="Could not read config.toml"):
+        config.load(path)
+
+
+def test_config_saved_by_notepad_with_a_byte_order_mark(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_bytes(b"\xef\xbb\xbf" + DEFAULTS.read_bytes().replace(b"1000.0", b"777"))
+    assert config.load(path).capital == 777
+
+
+@pytest.mark.parametrize("old,new,message", [
+    ("capital = 1000.0", 'capital = "1000"', "capital must be a number"),
+    ("capital = 1000.0", "capital = true", "capital must be a number"),
+    ('symbols = ["BTC/USD", "ETH/USD"]', 'symbols = "BTC/USD"', "symbols must be a list"),
+    ("poll_seconds = 60", "poll_seconds = 60.5", "poll_seconds must be a whole number"),
+    ("fast_ema = 20", "fast_ema = 20.0", "fast_ema must be a whole number"),
+    ("rsi_max = 75", 'rsi_max = "75"', "rsi_max must be a number"),
+    ("risk_per_trade = 0.01", 'risk_per_trade = "1%"', "risk_per_trade must be a number"),
+    ('mode = "paper"', "mode = 1", "mode must be text"),
+    ("fee = 0.004", "fee = 0.4", "fee must be a fraction"),
+    ("rsi_max = 75", "rsi_max = 101", "rsi_max must be between 0 and 100"),
+    ("fee = 0.004", "feee = 0.004", "Could not read"),
+])
+def test_wrong_values_in_config_are_reported(old, new, message, tmp_path):
+    text = DEFAULTS.read_text()
+    assert text.count(old) == 1
+    path = tmp_path / "config.toml"
+    path.write_text(text.replace(old, new))
+    with pytest.raises(config.ConfigError, match=message):
+        config.load(path)
+
+
+def test_whole_numbers_are_fine_where_fractions_are_expected(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(DEFAULTS.read_text().replace("capital = 1000.0", "capital = 250"))
+    assert config.load(path).capital == 250
+
+
 def test_live_mode_needs_explicit_opt_in(cfg, monkeypatch):
     live_cfg = dataclasses.replace(cfg, mode="live")
     for name in ("I_ACCEPT_LIVE_TRADING_RISK", "EXCHANGE_API_KEY", "EXCHANGE_API_SECRET"):
@@ -393,6 +929,7 @@ def test_telegram_failure_is_quiet_and_retried(monkeypatch, caplog):
 
     monkeypatch.setattr(requests, "post", down)
     telegram.send("hello")
+    telegram.flush()
     assert len(telegram.outbox) == 1 and "SECRET" not in caplog.text
 
     class Ok:
@@ -403,6 +940,48 @@ def test_telegram_failure_is_quiet_and_retried(monkeypatch, caplog):
     telegram.retry_at = 0
     telegram.flush()
     assert not telegram.outbox
+
+
+def test_telegram_never_blocks_trading_and_skips_a_message_it_keeps_refusing(monkeypatch):
+    telegram = Telegram("T", "1")
+    posts = []
+
+    class Refused:
+        def json(self):
+            return {"ok": False, "description": "Bad Request: chat not found"}
+
+    def post(url, **_):
+        posts.append(url)
+        return Refused()
+
+    monkeypatch.setattr(requests, "post", post)
+    telegram.send("first")
+    assert not posts  # sending only queues: delivery happens after trading, in flush()
+    telegram.send("second")
+    from bot import telegram as telegram_module
+
+    for _ in range(telegram_module.MAX_REFUSALS):
+        telegram.retry_at = 0
+        telegram.flush()
+    assert [m for m in telegram.outbox] == ["second"]
+
+    telegram.send_once("k", "x")
+    telegram.send_once("k", "x")
+    assert len(telegram.outbox) == 2
+    telegram.forget("k")
+    telegram.send_once("k", "x")
+    assert len(telegram.outbox) == 3
+
+
+def test_candles_skip_gaps_in_history(cfg):
+    history = [c for c in walk(2000) if not 400 <= c[0] // STEP < 900]  # a long outage
+
+    class Paged:
+        def fetch_ohlcv(self, _s, _tf, since, limit):
+            return [c for c in history if since <= c[0] < since + 150 * STEP]
+
+    got = Market(Paged(), cfg).candles(SYM, 1900, now_ms=1999 * STEP + 5)
+    assert got[0][0] == 99 * STEP and got[-1][0] == 1998 * STEP and len(got) == 1400
 
 
 def test_candles_are_paged_and_exclude_the_open_one(cfg):
@@ -427,6 +1006,39 @@ def test_backtest_charges_costs_and_adds_up(cfg):
     )
     assert real.trades and real.final < free.final
     assert real.final == pytest.approx(cfg.capital + sum(real.trades))
+
+
+def test_no_buys_while_a_coin_the_bot_holds_has_no_price(rig):
+    rig.store.open_position("OLD/USD", Fill(1.0, 100.0, 0.4), 90.0)  # its pair was delisted
+
+    def ticker(symbol):
+        if symbol == "OLD/USD":
+            raise ccxt.BadSymbol("gone")
+        return {"last": 100.0}
+
+    rig.client.fetch_ticker = ticker
+    rig.tick(enter=True)
+    assert rig.pos is None
+    assert f"Skipped a {SYM} buy signal: the bot holds OLD/USD and cannot get its price" in rig.messages
+
+
+def test_backtest_stops_buying_at_the_drawdown_limit_and_says_so(cfg):
+    risky = dataclasses.replace(
+        cfg, risk=config.RiskConfig(risk_per_trade=0.05, max_position=1.0, daily_loss_limit=0.9,
+                                    max_drawdown=0.05)
+    )
+    candles = walk(6000, seed=5, drift=-0.0004)
+    halted = backtest.run(candles, risky)
+    free = backtest.run(candles, dataclasses.replace(
+        risky, risk=dataclasses.replace(risky.risk, max_drawdown=0.99)))
+    assert halted.halted_at and len(halted.trades) < len(free.trades)
+    assert "The drawdown limit was reached on" in backtest.report(SYM, candles, risky)
+    assert "drawdown limit" not in backtest.report(SYM, walk(1500), cfg)
+
+
+def test_unknown_exchange_name_is_a_settings_error(cfg):
+    with pytest.raises(config.ConfigError, match="small letters"):
+        exchange_module.connect(dataclasses.replace(cfg, exchange="Kraken"))
 
 
 def test_backtest_on_random_prices_finds_no_edge(cfg):

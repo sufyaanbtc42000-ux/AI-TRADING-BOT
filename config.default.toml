@@ -1,3 +1,6 @@
+# The bot's settings. setup.bat copies this file to config.toml: edit that copy.
+# config.toml is yours and stays on your PC. Restart the bot after changing it.
+
 # "paper" = simulated money, real prices. "live" = real orders with real money.
 mode = "paper"
 
@@ -10,9 +13,9 @@ symbols = ["BTC/USD", "ETH/USD"]
 timeframe = "4h"
 poll_seconds = 60
 
-# How much the bot may use, in the quote currency. It keeps its own ledger and
-# never counts anything else in your account. Fixed when the ledger is first
-# created (data/paper.db or data/live.db).
+# How much the bot may use, in the quote currency. It keeps its own records and
+# never counts anything else in your account. If you change this later, the bot
+# starts counting again from the new amount.
 capital = 1000.0
 
 [strategy]

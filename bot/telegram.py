@@ -8,6 +8,8 @@ from collections import deque
 import requests
 
 log = logging.getLogger(__name__)
+FLUSH_SECONDS = 15
+MAX_REFUSALS = 5
 
 
 class Telegram:
@@ -17,6 +19,8 @@ class Telegram:
         self.prefix = prefix
         self.outbox: deque[str] = deque(maxlen=200)
         self.retry_at = 0.0
+        self.refusals = 0
+        self.sent_at: dict[str, float] = {}
 
     @classmethod
     def from_env(cls, prefix: str = "") -> "Telegram":
@@ -27,14 +31,26 @@ class Telegram:
         return bool(self.token and self.chat_id)
 
     def send(self, text: str) -> None:
-        """Queue a message and try to deliver it. Undelivered ones are retried."""
+        """Queue a message. flush() delivers it, so that sending never delays an order."""
         log.info("Alert: %s", text.replace("\n", " | "))
         if self.configured:
             self.outbox.append(f"{self.prefix}{text}"[:4000])
-            self.flush()
+
+    def send_once(self, key: str, text: str, every: float = 6 * 3600) -> None:
+        """Like send(), but at most once per `every` seconds for each key."""
+        now = time.monotonic()
+        if key not in self.sent_at or now - self.sent_at[key] >= every:
+            self.sent_at[key] = now
+            self.send(text)
+
+    def forget(self, key: str) -> None:
+        """Let send_once() send this key again straight away."""
+        self.sent_at.pop(key, None)
 
     def flush(self) -> None:
-        while self.outbox and time.monotonic() >= self.retry_at:
+        """Deliver what is queued. Anything that fails is kept and retried later."""
+        give_up = time.monotonic() + FLUSH_SECONDS
+        while self.outbox and self.retry_at <= time.monotonic() < give_up:
             try:
                 reply = self.call("sendMessage", chat_id=self.chat_id, text=self.outbox[0])
             except requests.RequestException as e:
@@ -44,8 +60,13 @@ class Telegram:
                 return
             if reply.get("ok"):
                 self.outbox.popleft()
+                self.refusals = 0
                 continue
             log.warning("Telegram refused a message: %s", reply.get("description"))
+            self.refusals += 1
+            if self.refusals >= MAX_REFUSALS:  # do not let one bad message block the rest
+                self.outbox.popleft()
+                self.refusals = 0
             wait = (reply.get("parameters") or {}).get("retry_after")
             self.retry_at = time.monotonic() + (wait or 60)
             return

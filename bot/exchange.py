@@ -6,10 +6,33 @@ import time
 
 import ccxt
 
-from .config import Config
+from .config import Config, ConfigError
 from .store import Fill, Position, Store
 
 log = logging.getLogger(__name__)
+
+# The exchange answered that it did not take the order.
+REFUSED = (
+    ccxt.ArgumentsRequired,
+    ccxt.AuthenticationError,
+    ccxt.BadRequest,
+    ccxt.InsufficientFunds,
+    ccxt.InvalidOrder,
+    ccxt.NotSupported,
+    ccxt.OperationRejected,
+)
+# It did not take the order this time, but the same order may work later.
+BUSY = (ccxt.DDoSProtection, ccxt.InvalidNonce, ccxt.OnMaintenance, ccxt.RateLimitExceeded)
+
+# Always charge fees in the quote currency, so the coins bought are the coins held.
+ORDER_PARAMS = {"kraken": {"oflags": "fciq"}}
+
+# A fee above this share of the trade means it was reported in some other unit.
+MAX_FEE = 0.05
+
+# How far to jump ahead when an exchange has no candles for a stretch of time.
+# Smaller than the smallest window any exchange returns, so that none are missed.
+GAP_CANDLES = 100
 
 
 class Rejected(Exception):
@@ -32,9 +55,33 @@ def connect(cfg: Config, name: str | None = None) -> ccxt.Exchange:
             "secret": os.environ["EXCHANGE_API_SECRET"].strip(),
         }
     name = name or cfg.exchange
+    if name == "binance":
+        options["options"] = {
+            # Binance refuses orders if the PC clock is a second ahead of its own.
+            "adjustForTimeDifference": True,
+            # Spot only, and nothing that needs the API key just to start up.
+            "fetchCurrencies": False,
+            "fetchMargins": False,
+            "fetchMarkets": {"types": ["spot"]},
+        }
     if name not in ccxt.exchanges:
-        raise ValueError(f"unknown exchange {name!r}")
+        raise ConfigError(f'"{name}" is not an exchange name. Use small letters, such as "kraken".')
     return getattr(ccxt, name)(options)
+
+
+def _refused(error: Exception) -> bool:
+    """Whether this error proves that the order was not executed."""
+    if isinstance(error, REFUSED):
+        return True
+    # ccxt has no class for many of Kraken's order errors. Its other unlisted
+    # errors, such as service timeouts, do not say what happened to the order.
+    return isinstance(error, ccxt.ExchangeError) and "EOrder:" in str(error)
+
+
+def free_balance(client: ccxt.Exchange, quote: str) -> float:
+    """Money the account can spend, including Kraken's Auto Earn balance (".F")."""
+    balance = client.fetch_balance()
+    return sum(float((balance.get(code) or {}).get("free") or 0) for code in (quote, f"{quote}.F"))
 
 
 def _fees(order: dict) -> list[dict]:
@@ -53,8 +100,14 @@ class Market:
         self.client.load_markets()
         for symbol in self.cfg.symbols:
             market = self.client.markets.get(symbol)
-            if not market or not market.get("spot") or market.get("active") is False:
-                raise ValueError(f"{symbol} is not an active spot pair on {self.client.id}")
+            if not market or not market.get("spot"):
+                raise ConfigError(f"{symbol} is not a spot pair on {self.client.id}")
+            if market.get("active") is False:
+                log.warning("%s is not trading on %s right now", symbol, self.client.id)
+
+    def refresh(self) -> None:
+        """Reload order rules and the exchange's clock. Both drift over months."""
+        self.client.load_markets(True)
 
     def price(self, symbol: str) -> float:
         price = self.client.fetch_ticker(symbol).get("last")
@@ -71,25 +124,32 @@ class Market:
         while since + step <= now_ms:
             batch = self.client.fetch_ohlcv(symbol, self.cfg.timeframe, since=since, limit=1000)
             fresh = [c for c in batch if c[0] >= since]
-            if not fresh:
-                break
-            found.update((c[0], c) for c in fresh)
-            since = max(c[0] for c in fresh) + step
+            if fresh:
+                found.update((c[0], c) for c in fresh)
+                since = max(c[0] for c in fresh) + step
+            else:  # before the coin was listed, or an outage: look further on
+                since += GAP_CANDLES * step
         closed = [found[t] for t in sorted(found) if t + step <= now_ms]
         return closed[-count:]
 
     def round_qty(self, symbol: str, qty: float, price: float) -> float:
-        """Round down to the exchange's step; 0 if below its minimum order."""
+        """Round down to the exchange's step; 0 if too small to be sold again at `price`."""
         self.client.load_markets()
-        try:
-            qty = float(self.client.amount_to_precision(symbol, qty))
-        except ccxt.InvalidOrder:  # rounds to zero
-            return 0.0
+
+        def floor(amount: float) -> float:
+            try:
+                return float(self.client.amount_to_precision(symbol, amount))
+            except ccxt.InvalidOrder:  # rounds to zero
+                return 0.0
+
+        qty = floor(qty)
+        # Where the fee is taken in coins, a little less than this is left to sell.
+        left = floor(qty * (1 - self.cfg.costs.fee))
         limits = self.client.market(symbol)["limits"]
         min_qty = (limits.get("amount") or {}).get("min") or 0
         min_cost = (limits.get("cost") or {}).get("min") or 0
-        # Leave room so the later sell and stop orders also clear the minimum.
-        if qty < min_qty * 1.05 or qty * price < min_cost * 1.2:
+        # The 1.2 leaves room for a sale somewhat below `price`.
+        if left <= 0 or left < min_qty or left * price < min_cost * 1.2:
             return 0.0
         return qty
 
@@ -131,14 +191,18 @@ class LiveBroker:
 
     def _submit(self, symbol: str, side: str, qty: float, price: float | None, params: dict) -> str:
         kind = "stop-loss" if params else f"market {side}"
+        params = {**ORDER_PARAMS.get(self.client.id, {}), **params}
         self.store.set_pending(symbol, f"{kind} {qty:.8g}")
         try:
             order = self.client.create_order(symbol, "market", side, qty, price, params)
-        except ccxt.ExchangeError as e:
+        except BUSY:
+            self.store.clear_pending(symbol)
+            raise
+        except Exception as e:
+            if not _refused(e):
+                raise Unknown(f"{kind} sent but got no clear answer: {e}") from e
             self.store.clear_pending(symbol)
             raise Rejected(f"{kind} rejected: {e}") from e
-        except Exception as e:
-            raise Unknown(f"{kind} sent but got no clear answer: {e}") from e
         if not order.get("id"):
             raise Unknown(f"{kind} sent but no order id came back")
         self.store.set_pending(symbol, f"{kind} {qty:.8g}, order {order['id']}")
@@ -149,7 +213,9 @@ class LiveBroker:
         filled = float(order.get("filled") or 0)
         gross = float(order.get("cost") or 0) or filled * float(order.get("average") or 0)
         if filled <= 0 or gross <= 0:
-            raise Unknown(f"order {order.get('id')} has no fill details")
+            note = f"order {order.get('id')} is done but shows no fill details"
+            self.store.set_pending(symbol, note)
+            raise Unknown(note)
         base, quote = symbol.split("/")
         fees = _fees(order)
         qty, fee = filled, 0.0
@@ -164,8 +230,10 @@ class LiveBroker:
                 fee += float(f["cost"])
             else:  # e.g. BNB: estimate
                 fee += gross * self.cfg.costs.fee
-        if not fees:
-            fee = gross * self.cfg.costs.fee
+        if not fees or fee > gross * MAX_FEE or qty < filled * (1 - MAX_FEE):
+            if fees:
+                log.error("Ignoring an impossible fee on order %s: %s", order.get("id"), fees)
+            qty, fee = filled, gross * self.cfg.costs.fee
         return Fill(qty, gross, fee)
 
     def _await_fill(self, order_id: str, symbol: str, qty: float, side: str) -> Fill:
@@ -192,7 +260,7 @@ class LiveBroker:
         return self._fill({**order, "side": side, "fees": _fees(order) or _fees(created)}, symbol)
 
     def buy(self, symbol: str, qty: float, price: float) -> Fill:
-        free = float(self.client.fetch_balance().get(self.cfg.quote, {}).get("free") or 0)
+        free = free_balance(self.client, self.cfg.quote)
         needed = qty * price * (1 + self.cfg.costs.fee)
         if free < needed:
             raise Rejected(f"needs {needed:.2f} {self.cfg.quote}, account has {free:.2f} free")
@@ -215,6 +283,7 @@ class LiveBroker:
                 try:
                     filled = self.check_stop(pos, price)
                 except StopMissing:
+                    self.store.set_stop(pos.symbol, None)
                     break
                 if filled:
                     return filled

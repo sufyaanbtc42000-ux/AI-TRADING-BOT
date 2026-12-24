@@ -8,12 +8,17 @@ import ccxt
 
 from .config import Config
 from .exchange import Market, Rejected, StopMissing, Unknown
-from .store import Position, Store
+from .store import Fill, Position, Store
 from .strategy import position_size, signals
 from .telegram import Telegram
 
 log = logging.getLogger(__name__)
-ALERT_REPEAT_SECONDS = 6 * 3600
+SPARE_CANDLES = 50  # so that a few missing candles do not stop trading
+OUTAGE_SECONDS = 300
+LATE_CANDLE_SECONDS = 900
+STOP_ATTEMPTS = 3
+DRAWDOWN = "maximum drawdown reached"
+CLI = r".venv\Scripts\python -m bot"  # how the README tells the user to run commands
 
 
 class Engine:
@@ -24,75 +29,93 @@ class Engine:
         self.broker = broker
         self.telegram = telegram
         self.prices: dict[str, float] = {}
-        self.alerted: dict[str, float] = {}
-        self.offline_since: float | None = None
+        self.outage_since: float | None = None
+        self.no_buys = "the risk limits have not been checked yet"
 
     # Loop ---------------------------------------------------------------
 
     def run(self) -> None:
+        self._fetch_prices(list(self.store.positions()))
         self.telegram.send(
             f"Bot started on {self.cfg.exchange}, {self.cfg.timeframe} candles\n{self.summary()}"
         )
         while True:
             started = time.monotonic()
-            self.tick()
+            try:
+                self.tick()
+            except Exception as e:  # a bad minute must not end the bot
+                self._problem("Main loop", e)
             self.telegram.flush()
             time.sleep(max(1.0, self.cfg.poll_seconds - (time.monotonic() - started)))
 
     def tick(self) -> None:
         # Also manage anything still held after its symbol left the config.
         symbols = list(dict.fromkeys([*self.store.positions(), *self.cfg.symbols]))
-        network_ok = True
-        fresh = set()
+        errors = self._fetch_prices(symbols)
+
+        def each(step) -> None:
+            for symbol in symbols:
+                if symbol in self.store.pending():
+                    errors[symbol] = Unknown(self.store.pending()[symbol])
+                elif symbol not in errors:  # never trade on an old price
+                    try:
+                        step(symbol)
+                    except Exception as e:
+                        errors[symbol] = e
+
+        # Stops first: one that filled while the PC was off changes what the bot is worth.
+        each(self._check_stop)
+        try:
+            self.no_buys = self._update_limits()
+        except Exception as e:  # positions must still be looked after
+            self.no_buys = "the risk limits could not be checked"
+            self._problem("Risk limits", e)
+        each(self._decide)
+
+        for symbol in symbols:
+            self._report(symbol, errors.get(symbol))
+        self._track_outage(errors)
+
+    def _fetch_prices(self, symbols: list[str]) -> dict[str, Exception]:
+        errors: dict[str, Exception] = {}
         for symbol in symbols:
             try:
                 self.prices[symbol] = self.market.price(symbol)
-                fresh.add(symbol)
-            except ccxt.OperationFailed as e:
-                network_ok = False
-                log.warning("No price for %s: %s", symbol, e)
             except Exception as e:
-                self._problem(symbol, e)
-        self._track_connection(network_ok)
+                errors[symbol] = e
+        return errors
 
-        self._update_limits()
-        for symbol in symbols:
-            try:
-                self._handle(symbol, symbol in fresh)
-            except Unknown as e:
-                self._alert_once(f"unknown:{symbol}", self._frozen_text(symbol, str(e)))
-            except ccxt.OperationFailed as e:
-                log.warning("%s: network problem, will retry: %s", symbol, e)
-            except Exception as e:
-                self._problem(symbol, e)
-
-    def _handle(self, symbol: str, fresh: bool) -> None:
-        pending = self.store.pending().get(symbol)
-        if pending:
-            self._alert_once(f"unknown:{symbol}", self._frozen_text(symbol, pending))
-            return
-        self.alerted.pop(f"unknown:{symbol}", None)
-
-        if not fresh:
-            return  # never trade on an old price
-        price = self.prices[symbol]
+    def _check_stop(self, symbol: str) -> None:
         pos = self.store.positions().get(symbol)
         if pos:
-            pos = self._protect(pos, price)
+            self._protect(pos, self.prices[symbol])
 
-        last_closed = self._now_ms() // self.cfg.timeframe_ms - 1
-        key = f"candle:{symbol}"
-        if self.store.get(key) == str(last_closed):
+    def _decide(self, symbol: str) -> None:
+        """Act on the newest finished candle, once."""
+        price = self.prices[symbol]
+        pos = self.store.positions().get(symbol)
+        last_closed = self.last_closed(self.cfg)
+        if self.store.get(f"candle:{symbol}") == str(last_closed):
             return
         if not pos and symbol not in self.cfg.symbols:
             return
-        candles = self.market.candles(symbol, self.cfg.strategy.warmup)
+        warmup = self.cfg.strategy.warmup
+        candles = self.market.candles(symbol, warmup + SPARE_CANDLES)
         if not candles or candles[-1][0] // self.cfg.timeframe_ms != last_closed:
-            return  # the exchange has not published it yet; look again next time
-        if not pos and len(candles) < self.cfg.strategy.warmup:
-            self._alert_once(
+            # The exchange has not published it yet: look again next time.
+            late = self._now_ms() / 1000 - (last_closed + 1) * self.cfg.timeframe_ms / 1000
+            if late > LATE_CANDLE_SECONDS:
+                self.telegram.send_once(
+                    f"late:{symbol}",
+                    f"{symbol}: the exchange has sent no new {self.cfg.timeframe} candle for "
+                    f"{late / 60:.0f} minutes, so no buy or sell signals. Stop-losses still work.",
+                )
+            return
+        self.telegram.forget(f"late:{symbol}")
+        if not pos and len(candles) < warmup:
+            self.telegram.send_once(
                 f"history:{symbol}",
-                f"{symbol}: only {len(candles)} of {self.cfg.strategy.warmup} candles available, "
+                f"{symbol}: only {len(candles)} of {warmup} candles available, "
                 "not opening trades",
             )
             return
@@ -103,7 +126,7 @@ class Engine:
         elif not pos and signal.enter:
             self._buy(symbol, price, signal.atr)
         # Saved last: if a step above fails on the network, the next tick retries it.
-        self.store.set(**{key: last_closed})
+        self.store.set(**{f"candle:{symbol}": last_closed})
 
     # Orders -------------------------------------------------------------
 
@@ -116,7 +139,8 @@ class Engine:
         qty = position_size(
             self.equity(), self.store.number("cash"), price, stop, self.cfg.costs.fee, self.cfg.risk
         )
-        qty = self.market.round_qty(symbol, qty, price)
+        # Checked at the stop price, so that the stop-loss order is large enough too.
+        qty = self.market.round_qty(symbol, qty, stop)
         if qty <= 0:
             self.telegram.send(f"Skipped a {symbol} buy signal: below the minimum order size")
             return
@@ -146,14 +170,20 @@ class Engine:
                     self._closed(pos, fill, "stop-loss hit")
                     return None
                 return pos
-        try:
-            self.store.set_stop(pos.symbol, self.broker.place_stop(pos))
-        except Rejected as e:
-            # Never hold a position without a stop.
-            self.telegram.send(f"{pos.symbol} stop-loss was rejected, selling now: {e}")
-            self._sell(pos, price, "no stop-loss possible")
-            return None
-        return self.store.positions()[pos.symbol]
+
+        for attempt in range(STOP_ATTEMPTS):
+            if attempt:
+                time.sleep(2)  # the coins just bought may not have settled yet
+            try:
+                self.store.set_stop(pos.symbol, self.broker.place_stop(pos))
+                return self.store.positions()[pos.symbol]
+            except Rejected as e:
+                reason = str(e)
+                log.warning("%s", reason)
+        # Never hold a position without a stop.
+        self.telegram.send(f"{pos.symbol} stop-loss was refused, selling now: {reason}")
+        self._sell(pos, price, "no stop-loss possible")
+        return None
 
     def _sell(self, pos: Position, price: float, reason: str) -> None:
         try:
@@ -164,7 +194,7 @@ class Engine:
             raise Unknown(note) from e
         self._closed(pos, fill, reason)
 
-    def _closed(self, pos: Position, fill, reason: str) -> None:
+    def _closed(self, pos: Position, fill: Fill, reason: str) -> None:
         pnl = self.store.close_position(pos, fill, reason)
         self.telegram.send(
             f"SELL {pos.symbol} ({reason})\n{pos.qty:.6g} at {fill.price:,.6g}\n"
@@ -174,45 +204,64 @@ class Engine:
 
     # Risk limits --------------------------------------------------------
 
-    def equity(self) -> float:
+    def _held_value(self) -> float:
         held = self.store.positions().values()
-        return self.store.number("cash") + sum(
-            p.qty * self.prices.get(p.symbol, p.entry) for p in held
-        )
+        return sum(p.qty * self.prices.get(p.symbol, p.entry) for p in held)
+
+    def equity(self) -> float:
+        return self.store.number("cash") + self._held_value()
 
     def entry_block(self) -> str:
         """Why new buys are not allowed right now, or an empty string."""
+        if self.no_buys:
+            return self.no_buys
         if self.store.get("halted"):
             return self.store.get("halted")
-        floor = self.store.number("day_start") * (1 - self.cfg.risk.daily_loss_limit)
-        if self.equity() <= floor:
+        if self._daily_loss_hit():
             return "daily loss limit reached, buying again after 00:00 UTC"
         return ""
 
-    def _update_limits(self) -> None:
-        if any(symbol not in self.prices for symbol in self.store.positions()):
-            return  # equity is not known yet
+    def _daily_loss_hit(self) -> bool:
+        """True from the moment the day's loss reaches the limit until the day ends."""
+        day = self.store.get("day")
+        floor = self.store.number("day_start") * (1 - self.cfg.risk.daily_loss_limit)
+        if self.store.get("loss_day") != day and self.equity() <= floor:
+            self.store.set(loss_day=day)
+        return self.store.get("loss_day") == day
+
+    def _update_limits(self) -> str:
+        """Roll the day over and apply the drawdown halt. Returns why it could not, if so."""
+        for symbol in self.store.positions():
+            if symbol not in self.prices:
+                return f"the bot holds {symbol} and cannot get its price"
+        money = self.cfg.quote
         equity = self.equity()
         today = datetime.fromtimestamp(self._now_ms() / 1000, timezone.utc).date().isoformat()
-        if self.store.get("day") != today:
-            first_run = not self.store.get("day")
+        last_day = self.store.get("day")
+        if last_day != today:
             before = self.store.number("day_start")
             self.store.set(day=today, day_start=repr(equity))
-            if not first_run:
+            if last_day:
                 change = equity - before
                 self.telegram.send(
-                    f"Daily summary: {change:+,.2f} {self.cfg.quote} "
+                    f"Summary since {last_day}: {change:+,.2f} {money} "
                     f"({change / before * 100:+.2f}%)\n{self.summary()}"
                 )
-        peak = max(self.store.number("peak"), equity)
-        self.store.set(peak=repr(peak))
-        if not self.store.get("halted") and equity <= peak * (1 - self.cfg.risk.max_drawdown):
-            self.store.set(halted="maximum drawdown reached")
+                self._refresh_market()
+        self._daily_loss_hit()
+
+        # "halted" is read first: "resume" clears it and the peak at the same time.
+        halted = self.store.get("halted")
+        self.store.raise_peak(equity)
+        peak = self.store.number("peak")
+        if not halted and equity <= peak * (1 - self.cfg.risk.max_drawdown):
+            self.store.set(halted=DRAWDOWN)
             self.telegram.send(
                 f"HALTED: equity {equity:,.2f} is {(1 - equity / peak) * 100:.1f}% below its peak. "
                 "No new buys. Open positions keep their stop-loss.\n"
-                "To continue, run: python -m bot resume"
+                f"To continue, run: {CLI} resume"
             )
+        return ""
 
     # Reporting ----------------------------------------------------------
 
@@ -224,48 +273,75 @@ class Engine:
             f"({(equity / initial - 1) * 100:+.2f}% since start)",
             f"Closed trades: {count}, {wins} won, {pnl:+,.2f} {self.cfg.quote}",
         ]
-        frozen = self.store.pending()
         for p in self.store.positions().values():
             price = self.prices.get(p.symbol)
             now = f", now {price:,.6g}" if price else ""
             lines.append(f"Holding {p.qty:.6g} {p.symbol} from {p.entry:,.6g}{now}, stop {p.stop:,.6g}")
-        lines += [f"FROZEN {symbol}: {note}" for symbol, note in frozen.items()]
+        lines += [f"FROZEN {symbol}: {note}" for symbol, note in self.store.pending().items()]
         if self.store.get("halted"):
             lines.append(f"New buys are off: {self.store.get('halted')}")
         return "\n".join(lines)
 
-    def _frozen_text(self, symbol: str, note: str) -> str:
-        return (
-            f"ACTION NEEDED: {symbol} is frozen ({note}).\n"
-            "It may have no stop-loss. The bot will not touch it until you check your orders on the exchange and run: "
-            f"python -m bot resolve {symbol}"
-        )
+    def _report(self, symbol: str, error: Exception | None) -> None:
+        if isinstance(error, Unknown):
+            self.telegram.send_once(
+                f"frozen:{symbol}",
+                f"ACTION NEEDED: {symbol} is frozen ({error}).\n"
+                "It may have no stop-loss. The bot will not touch it until you check your orders "
+                f"on the exchange and run: {CLI} resolve {symbol}",
+            )
+            return
+        self.telegram.forget(f"frozen:{symbol}")
+        if isinstance(error, ccxt.OperationFailed):
+            log.warning("%s: will retry: %s", symbol, error)
+            if isinstance(error, ccxt.InvalidNonce):  # usually this PC's clock
+                self._refresh_market()
+        elif error:
+            self._problem(symbol, error)
 
-    def _track_connection(self, ok: bool) -> None:
+    def _track_outage(self, errors: dict[str, Exception]) -> None:
+        """Say so if the exchange cannot be used for a while, and when it is back."""
+        failed = {s: e for s, e in errors.items() if isinstance(e, ccxt.OperationFailed)}
         now = time.monotonic()
-        if not ok and self.offline_since is None:
-            self.offline_since = now
-        elif ok and self.offline_since is not None:
-            minutes = (now - self.offline_since) / 60
-            self.offline_since = None
-            if minutes >= 5:
-                self.telegram.send(f"Exchange connection is back after {minutes:.0f} minutes")
-        elif not ok and now - self.offline_since > 300:
-            self._alert_once("offline", "Exchange unreachable for over 5 minutes, still retrying")
+        if not failed:
+            if self.outage_since is not None and now - self.outage_since >= OUTAGE_SECONDS:
+                minutes = (now - self.outage_since) / 60
+                self.telegram.send(f"The exchange is working again after {minutes:.0f} minutes")
+            self.outage_since = None
+            self.telegram.forget("outage")
+            return
+        if self.outage_since is None:
+            self.outage_since = now
+        if now - self.outage_since >= OUTAGE_SECONDS:
+            minutes = (now - self.outage_since) / 60
+            text = (
+                f"The exchange has not been working for {', '.join(failed)} "
+                f"for {minutes:.0f} minutes. Still retrying."
+            )
+            bare = [p.symbol for p in self.store.positions().values() if not p.stop_id]
+            if bare:
+                text += f"\nNo stop-loss in place right now: {', '.join(bare)}"
+            error = str(next(iter(failed.values())))[:300]
+            self.telegram.send_once("outage", f"{text}\nLast error: {error}")
 
-    def _problem(self, symbol: str, error: Exception) -> None:
-        log.error("%s failed", symbol, exc_info=error)
-        self._alert_once(
-            f"error:{symbol}:{type(error).__name__}",
-            f"Error on {symbol}: {type(error).__name__}: {str(error)[:300]}",
+    def _refresh_market(self) -> None:
+        try:
+            self.market.refresh()
+        except Exception as e:
+            log.warning("Could not refresh the exchange's rules: %s", e)
+
+    def _problem(self, where: str, error: Exception) -> None:
+        log.error("%s failed", where, exc_info=error)
+        self.telegram.send_once(
+            f"error:{where}:{type(error).__name__}",
+            f"Error, {where}: {type(error).__name__}: {str(error)[:300]}",
         )
-
-    def _alert_once(self, key: str, text: str) -> None:
-        now = time.monotonic()
-        if key not in self.alerted or now - self.alerted[key] > ALERT_REPEAT_SECONDS:
-            self.alerted[key] = now
-            self.telegram.send(text)
 
     @staticmethod
     def _now_ms() -> int:
         return int(time.time() * 1000)
+
+    @classmethod
+    def last_closed(cls, cfg: Config) -> int:
+        """Number of the newest finished candle."""
+        return cls._now_ms() // cfg.timeframe_ms - 1
