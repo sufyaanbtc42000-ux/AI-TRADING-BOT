@@ -551,6 +551,7 @@ def test_status_says_which_style_holds_what_and_which_is_looking(rig):
     assert f"NITRO (15m candles): holds {GOLD} long 1 from 100.1, stop 98.1" in said
     assert f"MODERATE (1h candles): looking for a trade on {GOLD}" in said
     assert "SNIPER (4h candles): not looking: switched off" in said
+    assert f"NITRO (15m candles): holds {GOLD} long 1 from 100.1, stop 98.1; not on ETHUSD, SOLUSD, XRPUSD (switched off)" in said
     rig.bot.command("/on crypto")
     assert f"MODERATE (1h candles): looking for a trade on {GOLD}, ETHUSD, SOLUSD, XRPUSD" in rig.bot.status()
     assert "NITRO (15m candles): holds" in rig.bot.status() and "; looking for a trade on ETHUSD" in rig.bot.status()
@@ -600,7 +601,46 @@ def test_a_yes_does_not_override_the_account_limits_or_a_newer_candle(rig):
     rig.tick(new_candle=False)
     rig.terminal.price[GOLD] = (103.0, 103.1)  # the price ran away
     assert "no longer where the signal was" in rig.bot.command("/yes 3")
+    rig.terminal.price[GOLD] = (100.95, 101.5)  # rules broken that the question did not name
+    said = rig.bot.command("/yes 3")
+    assert "since you were asked, the price has already moved 75%" in said and "the spread is wide" in said
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.terminal.down = True
+    assert "send /yes 3 again" in rig.bot.command("/yes 3")
+    rig.terminal.down = False
+    rig.terminal.login = 8  # MetaTrader was signed in to another account
+    assert "another account" in rig.bot.command("/yes 3") and rig.bot.questions == {}
     assert rig.opened() == []
+
+
+def test_a_yes_after_a_refusal_that_passed_still_works_once(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly")}
+    rig.tick()
+    rig.terminal.price[GOLD] = (103.0, 103.1)
+    assert "again until it lapses" in rig.bot.command("/yes 1")
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    assert "Taking it" in rig.bot.command("/yes 1")
+    assert "no open question" in rig.bot.command("/yes 1") and len(rig.opened()) == 1
+
+
+def test_a_yes_meets_a_loss_limit_reached_since_the_last_round(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly")}
+    rig.tick()
+    rig.terminal.equity = 9_600.0
+    assert "daily loss limit" in rig.bot.command("/yes 1") and rig.opened() == []
+
+
+def test_status_does_not_say_looking_where_a_style_cannot_trade(rig):
+    rig.terminal.hedging = False
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert f"MODERATE (1h candles): not on {GOLD} (another trade is open there)" in rig.bot.status()
+    rig.terminal.allowed = False
+    rig.tick(new_candle=False)
+    assert "SNIPER (4h candles): not looking: MetaTrader does not let the bot trade" in rig.bot.status()
 
 
 def test_small_breaches_of_the_entry_rules_are_asked_about(rig):
@@ -629,6 +669,10 @@ def test_asking_can_be_switched_off(rig):
     rig.terminal.price[GOLD] = (100.0, 100.5)
     rig.tick()
     assert rig.opened() == [] and rig.bot.questions == {} and not any("asks" in s for s in rig.said)
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.terminal.volume_min, rig.bot.names = 1.3, {}
+    rig.tick()
+    assert "Skipped a nitro" in rig.said[-1] and "smallest trade" in rig.said[-1]
     rig.bot.command("/on all")
     assert rig.bot.off("ask")  # "all" is about what is traded
 
@@ -637,9 +681,11 @@ def test_the_styles_mark_a_setup_that_breaks_one_rule():
     against = flat()
     for b in against[-30:-1]:
         b[1], b[2], b[3], b[4] = 90.0, 91.0, 89.0, 90.0  # the 50-candle average is still near 93
-    against[-1] = [against[-1][0], 90.0, 92.0, 90.0, 91.5]  # a breakout upwards, still below it
+    against[-1] = [against[-1][0], 90.0, 93.5, 90.0, 92.9]  # a breakout upwards, just below it
     nitro = setup(NITRO, against)
-    assert nitro.side == 1 and nitro.doubt == "the breakout goes against the 50-candle average"
+    assert nitro.side == 1 and nitro.doubt == "the breakout is just on the wrong side of the 50-candle average"
+    against[-1] = [against[-1][0], 90.0, 92.0, 90.0, 91.5]  # far below it: no setup at all
+    assert setup(NITRO, against) is None
     clean = flat()
     clean[-1] = [clean[-1][0], 100, 104, 100, 103.5]
     assert setup(NITRO, clean).doubt == ""

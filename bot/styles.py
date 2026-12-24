@@ -39,24 +39,35 @@ def _lines(candles):
     return closes, ema(closes, 20), ema(closes, 50), ema(closes, 200)
 
 
+NEAR = 0.5  # a trend rule missed by less than this many ATRs is "nearly right"
+PULLBACK = 6  # candles looked back over to see how deep a pullback went
+
+
 def setup(style: Style, candles: list[list[float]]) -> Setup | None:
     """What the newest finished candle calls for, if anything."""
     if len(candles) < WARMUP:
         return None
     closes, fast, slow, trend = _lines(candles)
-    size = atr(candles, 14)[-1] * style.stop_atr
+    unit = atr(candles, 14)[-1]
+    size = unit * style.stop_atr
     if not size > 0:
         return None
     side, doubt = 0, ""
     if style is NITRO:
         before = candles[-1 - BREAKOUT:-1]
         side = (closes[-1] > max(c[2] for c in before)) - (closes[-1] < min(c[3] for c in before))
-        if side and (closes[-1] - slow[-1]) * side <= 0:
-            doubt = "the breakout goes against the 50-candle average"
+        gap = (slow[-1] - closes[-1]) * side / unit
+        if side and gap >= NEAR:
+            side = 0
+        elif side and gap >= 0:
+            doubt = "the breakout is just on the wrong side of the 50-candle average"
     elif style is MODERATE:
         side = (fast[-2] <= slow[-2] and fast[-1] > slow[-1]) - (fast[-2] >= slow[-2] and fast[-1] < slow[-1])
-        if side and (closes[-1] - trend[-1]) * side <= 0:
-            doubt = "the price is on the wrong side of the 200-candle average"
+        gap = (trend[-1] - closes[-1]) * side / unit
+        if side and gap >= NEAR:
+            side = 0
+        elif side and gap >= 0:
+            doubt = "the price is just on the wrong side of the 200-candle average"
     else:
         strength = rsi(closes, 14)
         up = slow[-1] > trend[-1] and closes[-1] > trend[-1]
@@ -67,10 +78,10 @@ def setup(style: Style, candles: list[list[float]]) -> Setup | None:
             side = 1
         elif down and strength[-2] > 60 >= strength[-1]:
             side = -1
-        elif up and 40 <= strength[-2] < 45 <= strength[-1]:
-            side, doubt = 1, f"the pullback was shallow (RSI only fell to {strength[-2]:.0f})"
-        elif down and 60 >= strength[-2] > 55 >= strength[-1]:
-            side, doubt = -1, f"the pullback was shallow (RSI only rose to {strength[-2]:.0f})"
+        elif up and 40 <= (low := min(strength[-1 - PULLBACK:-1])) and strength[-2] < 45 <= strength[-1]:
+            side, doubt = 1, f"the pullback was shallow (RSI only fell to {low:.0f})"
+        elif down and 60 >= (high := max(strength[-1 - PULLBACK:-1])) and strength[-2] > 55 >= strength[-1]:
+            side, doubt = -1, f"the pullback was shallow (RSI only rose to {high:.0f})"
     return Setup(side, size, size * style.target, doubt) if side else None
 
 

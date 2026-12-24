@@ -170,11 +170,12 @@ style what it holds and where it is looking for a trade.
 
 **Setups that nearly fit.** When a setup breaks exactly the kind of rule that is a
 judgement call, the bot asks you instead of skipping it: a breakout or a cross
-against the longer average, a shallow pullback, a spread or a price move up to one
+just on the wrong side of the longer average (by less than half an ATR), a shallow pullback, a spread or a price move up to one
 and a half times the limit, or a smallest trade that risks up to one and a half
 times the style's share. It sends the trade with its stop-loss and risk; `/yes`
 takes it, `/no` or ten minutes of silence leaves it. A yes never overrides the
 account limits, a pause or a switch, and it lapses when the next candle finishes.
+If the price or the spread has got worse since the question, the yes is not carried out.
 These trades break the rules they were tested with, so expect them to do worse.
 
 Switching something off stops new trades only. Open trades keep their stop-loss
