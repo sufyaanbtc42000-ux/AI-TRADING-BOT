@@ -23,6 +23,7 @@ class Setup:
     side: int  # +1 buy, -1 sell short
     stop: float  # distance from the entry price to the stop-loss
     target: float  # distance to the take-profit, 0 for none
+    doubt: str = ""  # the one rule this setup breaks, if it is only nearly right
 
 
 NITRO = Style("nitro", "15m", 1.5, 2.0, 32, "fast breakouts on 15-minute candles, many trades")
@@ -46,25 +47,31 @@ def setup(style: Style, candles: list[list[float]]) -> Setup | None:
     size = atr(candles, 14)[-1] * style.stop_atr
     if not size > 0:
         return None
-    side = 0
+    side, doubt = 0, ""
     if style is NITRO:
         before = candles[-1 - BREAKOUT:-1]
-        if closes[-1] > max(c[2] for c in before) and closes[-1] > slow[-1]:
-            side = 1
-        elif closes[-1] < min(c[3] for c in before) and closes[-1] < slow[-1]:
-            side = -1
+        side = (closes[-1] > max(c[2] for c in before)) - (closes[-1] < min(c[3] for c in before))
+        if side and (closes[-1] - slow[-1]) * side <= 0:
+            doubt = "the breakout goes against the 50-candle average"
     elif style is MODERATE:
-        if fast[-2] <= slow[-2] and fast[-1] > slow[-1] and closes[-1] > trend[-1]:
-            side = 1
-        elif fast[-2] >= slow[-2] and fast[-1] < slow[-1] and closes[-1] < trend[-1]:
-            side = -1
+        side = (fast[-2] <= slow[-2] and fast[-1] > slow[-1]) - (fast[-2] >= slow[-2] and fast[-1] < slow[-1])
+        if side and (closes[-1] - trend[-1]) * side <= 0:
+            doubt = "the price is on the wrong side of the 200-candle average"
     else:
         strength = rsi(closes, 14)
-        if slow[-1] > trend[-1] and closes[-1] > trend[-1] and strength[-2] < 40 <= strength[-1]:
+        up = slow[-1] > trend[-1] and closes[-1] > trend[-1]
+        down = slow[-1] < trend[-1] and closes[-1] < trend[-1]
+        # A pullback that ends is clean from below 40 (above 60 in a downtrend), and
+        # only shallow from below 45 (above 55).
+        if up and strength[-2] < 40 <= strength[-1]:
             side = 1
-        elif slow[-1] < trend[-1] and closes[-1] < trend[-1] and strength[-2] > 60 >= strength[-1]:
+        elif down and strength[-2] > 60 >= strength[-1]:
             side = -1
-    return Setup(side, size, size * style.target) if side else None
+        elif up and 40 <= strength[-2] < 45 <= strength[-1]:
+            side, doubt = 1, f"the pullback was shallow (RSI only fell to {strength[-2]:.0f})"
+        elif down and 60 >= strength[-2] > 55 >= strength[-1]:
+            side, doubt = -1, f"the pullback was shallow (RSI only rose to {strength[-2]:.0f})"
+    return Setup(side, size, size * style.target, doubt) if side else None
 
 
 def leave(style: Style, candles: list[list[float]], side: int, bars_held: int) -> str:

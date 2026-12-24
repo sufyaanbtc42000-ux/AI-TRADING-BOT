@@ -190,7 +190,7 @@ def test_a_trade_risks_the_share_of_its_style_and_carries_stop_and_target(rig):
     gold = [s for s in rig.opened() if s[1] == GOLD]
     assert gold == [("open", GOLD, 1, 1.0, 98.1, 104.1, magic(NITRO), 0)]  # 2% of 10,000 / (2.0 * 100)
     said = "\n".join(rig.said)
-    assert f"BUY 1 {GOLD}" in said and "risk about 200.00 USD" in said
+    assert f"NITRO took a trade: BUY 1 {GOLD}" in said and "risk about 200.00 USD" in said
 
 
 def test_each_style_has_its_own_share(rig):
@@ -538,3 +538,108 @@ def test_a_fault_after_the_account_answered_is_still_an_outage(rig, monkeypatch)
             rig.bot._outage(e)
         clock[0] += 200
     assert sum("has not answered" in s for s in rig.said) == 1
+
+
+# Who trades, who looks, and asking first ---------------------------------------
+
+
+def test_status_says_which_style_holds_what_and_which_is_looking(rig):
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.bot.store.set(**{"off:crypto": "1", "off:sniper": "1"})
+    rig.tick()
+    said = rig.bot.status()
+    assert f"NITRO (15m candles): holds {GOLD} long 1 from 100.1, stop 98.1" in said
+    assert f"MODERATE (1h candles): looking for a trade on {GOLD}" in said
+    assert "SNIPER (4h candles): not looking: switched off" in said
+    rig.bot.command("/on crypto")
+    assert f"MODERATE (1h candles): looking for a trade on {GOLD}, ETHUSD, SOLUSD, XRPUSD" in rig.bot.status()
+    assert "NITRO (15m candles): holds" in rig.bot.status() and "; looking for a trade on ETHUSD" in rig.bot.status()
+
+
+def test_a_setup_that_nearly_fits_is_put_to_the_owner_and_taken_on_a_yes(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"moderate": Setup(-1, 2.0, 0, "the price is on the wrong side of the 200-candle average")}
+    rig.tick()
+    assert rig.opened() == []
+    asked = rig.said[-1]
+    assert asked.startswith(f"MODERATE asks: SELL SHORT 0.5 {GOLD} at about 100?")
+    assert "wrong side of the 200-candle average" in asked and "/yes 1" in asked and "risk about 100.00 USD" in asked
+    assert "question 1" in rig.bot.status()
+    rig.tick(new_candle=False)
+    assert rig.opened() == [] and sum("asks" in s for s in rig.said) == 1  # asked once
+    rig.type("/yes 1")
+    rig.tick(new_candle=False)
+    assert len(rig.opened()) == 1 and rig.opened()[0][3] == 0.5
+    assert any("MODERATE took a trade with your yes" in s for s in rig.said)
+    assert "no open question" in rig.bot.command("/yes 1")  # a second yes buys nothing more
+    assert len(rig.opened()) == 1
+
+
+def test_no_and_silence_leave_the_setup(rig, monkeypatch):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "the breakout goes against the 50-candle average")}
+    rig.tick()
+    assert "Left it" in rig.bot.command("/no")  # the only open question needs no number
+    assert rig.bot.questions == {} and rig.opened() == []
+    rig.tick()
+    clock = [mt5_module.time.monotonic() + 601]
+    monkeypatch.setattr(mt5_module.time, "monotonic", lambda: clock[0])
+    assert "lapsed" in rig.bot.command("/yes 2") and rig.opened() == []
+
+
+def test_a_yes_does_not_override_the_account_limits_or_a_newer_candle(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "the breakout goes against the 50-candle average")}
+    rig.tick()
+    rig.bot.store.set(halted="paused by you")
+    assert "Not taken" in rig.bot.command("/yes 1") and "paused by you" in rig.said[-1] + rig.bot.command("/status")
+    rig.bot.store.set(halted="")
+    rig.tick()  # asks again, about the new candle
+    rig.candle += 1  # and another candle finishes before the answer
+    assert "a new candle has finished since" in rig.bot.command("/yes 2")
+    rig.tick(new_candle=False)
+    rig.terminal.price[GOLD] = (103.0, 103.1)  # the price ran away
+    assert "no longer where the signal was" in rig.bot.command("/yes 3")
+    assert rig.opened() == []
+
+
+def test_small_breaches_of_the_entry_rules_are_asked_about(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.terminal.price[GOLD] = (100.0, 100.5)  # spread 25% of the stop: the limit is 20%, asked up to 30%
+    rig.tick()
+    assert "the spread is wide (25% of the stop distance)" in rig.said[-1] and rig.opened() == []
+    rig.terminal.price[GOLD] = (101.1, 101.2)  # moved 60% of the stop: the limit is 50%, asked up to 75%
+    rig.tick()
+    assert "already moved 60% of the stop distance" in rig.said[-1]
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.terminal.volume_min, rig.bot.names = 1.3, {}  # the smallest trade risks 260, the style may 200
+    rig.tick()
+    assert "the smallest trade the broker allows risks 260.00 USD, more than the 200.00" in rig.said[-1]
+    rig.bot.command("/yes 3")
+    assert [s[3] for s in rig.opened()] == [1.3]
+
+
+def test_asking_can_be_switched_off(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    assert "nearly fit: OFF" in rig.bot.command("/off ask")
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "the breakout goes against the 50-candle average")}
+    rig.tick()
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.terminal.price[GOLD] = (100.0, 100.5)
+    rig.tick()
+    assert rig.opened() == [] and rig.bot.questions == {} and not any("asks" in s for s in rig.said)
+    rig.bot.command("/on all")
+    assert rig.bot.off("ask")  # "all" is about what is traded
+
+
+def test_the_styles_mark_a_setup_that_breaks_one_rule():
+    against = flat()
+    for b in against[-30:-1]:
+        b[1], b[2], b[3], b[4] = 90.0, 91.0, 89.0, 90.0  # the 50-candle average is still near 93
+    against[-1] = [against[-1][0], 90.0, 92.0, 90.0, 91.5]  # a breakout upwards, still below it
+    nitro = setup(NITRO, against)
+    assert nitro.side == 1 and nitro.doubt == "the breakout goes against the 50-candle average"
+    clean = flat()
+    clean[-1] = [clean[-1][0], 100, 104, 100, 103.5]
+    assert setup(NITRO, clean).doubt == ""
