@@ -2325,3 +2325,24 @@ def test_check_before_the_first_run_creates_no_ledger(cfg, tmp_path, monkeypatch
     code, out = run_check(live_cfg, client, tmp_path, monkeypatch, capsys)
     assert "OK    Reading open orders: allowed" in out and key.refused == 0
     assert not (tmp_path / "data").exists() and client.nonce.store is None
+
+
+def test_the_first_kraken_number_in_a_ledger_is_above_both_clocks(cfg, monkeypatch):
+    """After an update from a version that numbered by the PC clock, which is still fast."""
+    clocks = Clocks(monkeypatch)
+    client = _kraken_window(cfg, monkeypatch, KrakenKey(clocks))
+    clocks.pc_ahead = 3600.0
+    used_before = clocks.ms + 3_600_000  # what the key last saw
+    store = Store(":memory:", 1000)
+    exchange_module.remember_nonces(client, store)
+    Market(client, cfg).clock_error()  # the bot now follows the exchange's clock
+    first = client.nonce()
+    assert first >= used_before
+    clocks.pc_ahead = 0.0  # the clock is put right: still upwards, from the ledger
+    assert client.nonce() == first + 1
+    # A slow clock: the exchange's time is the higher one.
+    slow = _kraken_window(cfg, monkeypatch, KrakenKey(clocks))
+    clocks.pc_ahead = -3600.0
+    exchange_module.remember_nonces(slow, Store(":memory:", 1000))
+    Market(slow, cfg).clock_error()
+    assert slow.nonce() == clocks.ms

@@ -111,6 +111,10 @@ class KrakenNonce:
         # clocks say, also in another window and after a restart.
         if self.store:
             try:
+                if not self.store.get("nonce"):
+                    # The first one in this ledger: the key may last have been used by
+                    # this PC's clock, as older versions did, so start above both clocks.
+                    number = max(number, self.client.milliseconds())
                 number = self.store.next_nonce(number)
             except sqlite3.Error as e:  # the order must still go out
                 log.warning("Could not save the request number: %s", e)
