@@ -1,6 +1,9 @@
+import socket
+
 import pytest
 import requests
 
+from bot import __main__ as cli
 from bot import config
 
 SECRETS = (
@@ -14,10 +17,13 @@ SECRETS = (
 
 @pytest.fixture(autouse=True)
 def sealed_off(monkeypatch):
-    """Tests never use your keys, your settings or the internet."""
+    """Tests never use your keys, your settings or the internet, and do not mind a running bot."""
     for name in SECRETS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(config, "load_dotenv", lambda *_a, **_k: None)
+    with socket.socket() as spare:
+        spare.bind(("127.0.0.1", 0))
+        monkeypatch.setattr(cli, "LOCK_PORT", spare.getsockname()[1])
 
     def blocked(*_a, **_k):
         raise AssertionError("a test tried to use the internet")

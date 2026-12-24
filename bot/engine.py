@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 SPARE_CANDLES = 50  # so that a few missing candles do not stop trading
 OUTAGE_SECONDS = 300
 LATE_CANDLE_SECONDS = 900
+ACCOUNT_CHECK_SECONDS = 3600
 CLOCK_TOLERANCE_MS = 30_000
 STOP_ATTEMPTS = 3
 DRAWDOWN = "maximum drawdown reached"
@@ -36,6 +37,7 @@ class Engine:
         self.no_buys = "the risk limits have not been checked yet"
         self.no_buys_since: float | None = None
         self.clock_checked = False
+        self.account_check_at = 0.0
 
     # Loop ---------------------------------------------------------------
 
@@ -62,6 +64,12 @@ class Engine:
         # Also manage anything still held after its symbol left the config.
         symbols = list(dict.fromkeys([*self.store.positions(), *self.cfg.symbols]))
         errors = self._fetch_prices(symbols)
+        if self.cfg.live and time.monotonic() >= self.account_check_at:
+            self._check_account(errors)
+        frozen = self.store.pending()
+        for symbol in symbols:
+            if symbol not in frozen:  # so that a new freeze is announced at once
+                self.telegram.forget(f"frozen:{symbol}")
 
         def each(step) -> None:
             for symbol in symbols:
@@ -335,7 +343,6 @@ class Engine:
                 f"on the exchange and run: {CLI} resolve {symbol}",
             )
             return
-        self.telegram.forget(f"frozen:{symbol}")
         if isinstance(error, ccxt.OperationFailed):
             log.warning("%s: will retry: %s", symbol, error)
             if isinstance(error, ccxt.InvalidNonce):  # usually this PC's clock
@@ -364,9 +371,17 @@ class Engine:
                 f"The exchange has not been working for {', '.join(failed)} "
                 f"for {minutes:.0f} minutes. Still retrying."
             )
-            bare = [p.symbol for p in self.store.positions().values() if not p.stop_id]
+            held = self.store.positions().values()
+            bare = [p.symbol for p in held if not p.stop_id]
             if bare:
                 text += f"\nNo stop-loss in place right now: {', '.join(bare)}"
+            # A stop that was being cancelled for a sale when the trouble began may be gone.
+            unseen = [p.symbol for p in held if p.stop_id and p.symbol in failed and self.cfg.live]
+            if unseen:
+                text += (
+                    "\nThe bot cannot see its stop-loss orders right now. Check on the "
+                    f"exchange that one is still open for: {', '.join(unseen)}"
+                )
             error = str(next(iter(failed.values())))[:300]
             self.telegram.send_once("outage", f"{text}\nLast error: {error}")
 
@@ -376,6 +391,24 @@ class Engine:
         except Exception as e:
             log.warning("Could not refresh the exchange's rules: %s", e)
         self._check_clock()
+
+    def _check_account(self, errors: dict[str, Exception]) -> None:
+        """While no coin is held, nothing else needs the API key. Without this look,
+        a key that stopped working would go unnoticed until the next buy signal."""
+        try:
+            self.broker.free()
+        except ccxt.OperationFailed as e:
+            errors["the account"] = e  # reported like any other outage, and tried again
+        except Exception as e:
+            self.telegram.send_once(
+                "account",
+                "The exchange does not let the bot use its account, so it cannot trade: "
+                f"{type(e).__name__}: {str(e)[:300]}\nCheck the API key. "
+                "The bot carries on by itself once it works.",
+            )
+        else:
+            self.telegram.forget("account")
+            self.account_check_at = time.monotonic() + ACCOUNT_CHECK_SECONDS
 
     def _check_clock(self) -> None:
         """Candles close by the exchange's clock, so follow it if this PC's is wrong."""

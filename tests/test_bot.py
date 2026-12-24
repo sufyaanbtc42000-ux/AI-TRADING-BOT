@@ -449,6 +449,61 @@ def test_outage_is_reported_then_repeated_every_six_hours_then_recovery(rig, mon
     assert len(rig.messages) == 3 and "working again" in rig.messages[2]
 
 
+def test_a_key_that_stops_working_is_noticed_even_with_nothing_to_trade(live, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock[0])
+    calls = []
+    working = live.client.fetch_balance
+
+    def balance():
+        calls.append(clock[0])
+        return working()
+
+    live.client.fetch_balance = balance
+    for _ in range(61):  # an hour of quiet loops: one look at the start, one an hour later
+        live.engine.tick()
+        clock[0] += 60
+    assert calls == [0.0, 3600.0] and not live.messages
+
+    def refused():
+        raise ccxt.AuthenticationError('kraken {"error":["EAPI:Invalid key"]}')
+
+    live.client.fetch_balance = refused
+    clock[0] += 3600
+    live.engine.tick()
+    live.engine.tick()
+    assert len(live.messages) == 1 and "cannot trade" in live.messages[0]
+    assert "EAPI:Invalid key" in live.messages[0]
+    live.client.fetch_balance = working  # fixed: the next problem is reported at once
+    live.engine.tick()
+    live.client.fetch_balance = refused
+    clock[0] += 3600
+    live.engine.tick()
+    assert len(live.messages) == 2
+
+
+def test_an_account_that_cannot_be_reached_counts_as_an_outage(live, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock[0])
+
+    def unreachable():
+        raise ccxt.DDoSProtection('binance {"code":-2015,"msg":"Invalid API-key, IP, or permissions"}')
+
+    live.client.fetch_balance = unreachable
+    for _ in range(7):
+        live.engine.tick()
+        clock[0] += 60
+    assert len(live.messages) == 1
+    assert "not been working for the account" in live.messages[0] and "-2015" in live.messages[0]
+
+
+def test_paper_mode_never_asks_for_the_account(cfg, monkeypatch):
+    paper = Rig(cfg, False, monkeypatch)
+    paper.client.fetch_balance = lambda: (_ for _ in ()).throw(AssertionError("asked"))
+    paper.tick(enter=True)
+    assert paper.pos
+
+
 def test_account_calls_failing_while_prices_work_is_an_outage_too(live, monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock[0])
@@ -459,6 +514,7 @@ def test_account_calls_failing_while_prices_work_is_an_outage_too(live, monkeypa
         clock[0] += 60
         live.engine.tick()
     assert len(live.messages) == 1 and "clock" in live.messages[0]
+    assert f"Check on the exchange that one is still open for: {SYM}" in live.messages[0]
 
 
 def test_a_position_whose_pair_left_the_config_is_still_managed(rig):
@@ -592,6 +648,19 @@ def test_a_power_cut_while_buying_does_not_lead_to_a_second_buy(live):
     live.store.clear_pending(SYM)  # even if the freeze were lifted without "resolve"
     restarted.tick()
     assert live.pos is None and len(live.client.sent) == 1
+
+
+def test_a_pair_that_freezes_again_right_after_resolve_is_announced_again(live, monkeypatch):
+    lost = lambda _side, params: ccxt.RequestTimeout("lost") if params else None
+    live.client.fail_create = lost
+    live.tick(enter=True)  # bought, but the stop-loss order got no answer
+    live.engine.tick()
+    assert sum("ACTION NEEDED" in m for m in live.messages) == 1
+    resolve(live, monkeypatch, SYM, still_held=True)
+    live.engine.tick()  # the new stop-loss order gets no answer either
+    live.engine.tick()
+    assert SYM in live.store.pending()
+    assert sum("ACTION NEEDED" in m for m in live.messages) == 2
 
 
 def test_resolve_accepts_the_pair_in_small_letters(live, monkeypatch, capsys):
@@ -981,6 +1050,17 @@ def test_an_unexpected_error_is_reported_once_and_the_bot_starts_again(cfg, monk
     cli.single_instance().close()  # the lock was given back
 
 
+def test_a_second_copy_is_refused_and_update_waits_for_the_bot_to_stop(capsys):
+    lock = cli.single_instance()
+    with pytest.raises(cli.AlreadyRunning):
+        cli.single_instance()
+    with pytest.raises(SystemExit) as stop:
+        cli.cmd_stopped(None, None)
+    assert stop.value.code == 1 and "The bot is running" in capsys.readouterr().out
+    lock.close()
+    cli.cmd_stopped(None, None)  # nothing running now: no complaint
+
+
 def test_bad_settings_end_the_bot_instead_of_restarting_it(cfg, monkeypatch):
     def refuse(_cfg, _telegram):
         raise config.ConfigError("symbols is empty")
@@ -1130,10 +1210,14 @@ def test_telegram_failure_is_quiet_and_retried(monkeypatch, caplog):
 
 def test_telegram_answering_nonsense_is_treated_as_unreachable(monkeypatch):
     telegram = Telegram("TOKEN", "1")
-    monkeypatch.setattr(requests, "post", lambda url, **_k: type("R", (), {"json": lambda _s: ["?"]})())
-    telegram.send("hello")
-    telegram.flush()
-    assert list(telegram.outbox) == ["hello"]
+    for nonsense in (["?"], {"ok": False, "parameters": "soon"}, {"parameters": {"retry_after": "x"}}):
+        monkeypatch.setattr(
+            requests, "post", lambda url, **_k: type("R", (), {"json": lambda _s: nonsense})()
+        )
+        telegram.retry_at = 0.0
+        telegram.send("hello")
+        telegram.flush()
+        assert telegram.outbox and telegram.retry_at > 0
 
 
 def test_forget_also_covers_keys_below_it():

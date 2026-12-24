@@ -54,23 +54,23 @@ class Telegram:
         while self.outbox and self.retry_at <= time.monotonic() < give_up:
             try:
                 reply = self.call("sendMessage", chat_id=self.chat_id, text=self.outbox[0])
-                reply.get("ok")
-            except Exception as e:
+                ok, why = reply.get("ok"), reply.get("description")
+                wait = float((reply.get("parameters") or {}).get("retry_after") or 60)
+            except Exception as e:  # whatever it is, it must not reach the trading loop
                 # The exception text contains the URL, and so the token. Log only its type.
                 log.warning("Telegram unreachable (%s), will retry", type(e).__name__)
                 self.retry_at = time.monotonic() + 30
                 return
-            if reply.get("ok"):
+            if ok:
                 self.outbox.popleft()
                 self.refusals = 0
                 continue
-            log.warning("Telegram refused a message: %s", reply.get("description"))
+            log.warning("Telegram refused a message: %s", why)
             self.refusals += 1
             if self.refusals >= MAX_REFUSALS:  # do not let one bad message block the rest
                 self.outbox.popleft()
                 self.refusals = 0
-            wait = (reply.get("parameters") or {}).get("retry_after")
-            self.retry_at = time.monotonic() + (wait or 60)
+            self.retry_at = time.monotonic() + wait
             return
 
     def call(self, method: str, **params) -> dict:
@@ -81,7 +81,9 @@ class Telegram:
         """Chats that messaged the bot recently, to help find the chat id."""
         reply = self.call("getUpdates")
         if not reply.get("ok"):
-            raise ValueError(f"Telegram said: {reply.get('description')}")
+            raise ValueError(
+                f"Telegram said: {reply.get('description')}. Check TELEGRAM_BOT_TOKEN in .env."
+            )
         found = {}
         for update in reply["result"]:
             chat = (update.get("message") or {}).get("chat")

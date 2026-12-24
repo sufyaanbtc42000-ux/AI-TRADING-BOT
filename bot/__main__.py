@@ -323,7 +323,7 @@ def cmd_resolve(cfg: config.Config, args) -> None:
             f"The ledger holds {pos.qty:.8g} {symbol}. Cancel any open {symbol} sell or\n"
             "stop order on the exchange, then run this again with one of:\n"
             "  --sold-at PRICE   the coins were sold\n"
-            "  --still-held      the coins are still in your account\n"
+            "  --still-held      all of the coins are still in your account\n"
             "If only part of them was sold, sell the rest first, then use --sold-at with\n"
             "the average price."
         )
@@ -418,7 +418,8 @@ def main() -> None:
         print(f"Error: Telegram is unreachable ({type(e).__name__})")
         sys.exit(1)
     except (ccxt.BaseError, ValueError) as e:
-        print(f"Error: {type(e).__name__}: {e}")
+        kind = "" if type(e) is ValueError else f"{type(e).__name__}: "
+        print(f"Error: {kind}{e}")
         sys.exit(1)
 
 

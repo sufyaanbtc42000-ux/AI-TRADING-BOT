@@ -291,8 +291,12 @@ class LiveBroker:
         # Some exchanges report fees only in the reply to the order itself.
         return self._fill({**order, "side": side, "fees": _fees(order) or _fees(created)}, symbol)
 
+    def free(self) -> float:
+        """Money in the account that is not tied up in orders."""
+        return free_balance(self.client, self.cfg.quote)
+
     def buy(self, symbol: str, qty: float, price: float) -> Fill:
-        free = free_balance(self.client, self.cfg.quote)
+        free = self.free()
         needed = qty * price * (1 + self.cfg.costs.fee)
         if free < needed:
             raise Rejected(f"needs {needed:.2f} {self.cfg.quote}, account has {free:.2f} free")
