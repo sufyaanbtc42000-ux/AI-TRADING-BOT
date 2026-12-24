@@ -36,6 +36,7 @@ EMA = Style("ema", "1h", 2.5, 0.0, 0, "the 20, 55, 200, 233 and 987 EMAs in line
             bars=3000, only=("gold", "BTCUSD"))
 STYLES = {s.name: s for s in (NITRO, MODERATE, SNIPER, EMA)}  # new ones go last: the order numbers trades
 EMA_WARMUP = 2500
+COLOUR = 3  # the 55 EMA's colour is its direction over this many candles
 WARMUP = 600
 BREAKOUT = 20  # Nitro: a close beyond the highest or lowest of this many candles
 
@@ -54,7 +55,7 @@ def _in_line(closes, lines, i: int, unit: float) -> tuple[int, str]:
     the 987 EMA is missed, and by a little."""
     e20, e55, e200, e233, e987 = lines
     for side in (1, -1):
-        if (e55[i] - e55[i - 1]) * side > 0 and (e20[i] - e200[i]) * side > 0 and (closes[i] - e233[i]) * side > 0:
+        if (e55[i] - e55[i - COLOUR]) * side > 0 and (e20[i] - e200[i]) * side > 0 and (closes[i] - e233[i]) * side > 0:
             gap = (e987[i] - closes[i]) * side / unit
             if gap < 0:
                 return side, ""
@@ -133,7 +134,7 @@ def leave(style: Style, candles: list[list[float]], side: int, bars_held: int) -
         return "time is up"
     if style is EMA and len(candles) >= WARMUP:  # the exit lines need no long run of candles
         closes, (e20, e55, e200, _e233, _e987) = _ema_lines(candles)
-        if (e55[-1] - e55[-2]) * side < 0:
+        if (e55[-1] - e55[-1 - COLOUR]) * side < 0:
             return "the 55 EMA changed colour"
         if (e20[-1] - e200[-1]) * side < 0:
             return "the 20 EMA crossed the 200"

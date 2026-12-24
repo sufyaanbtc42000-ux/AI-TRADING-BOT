@@ -781,3 +781,12 @@ def test_the_ema_exits_work_with_a_short_history():
         p = bars[-1][4] - 8.0
         bars.append([bars[-1][0] + 3600, p, p + 0.5, p - 0.5, p])
     assert leave(styles.EMA, bars, 1, 5) == "the 55 EMA changed colour"
+
+
+def test_one_candle_against_the_trend_does_not_change_the_55s_colour():
+    bars = _trend()
+    p = bars[-1][4] - 5.0  # one close below the 55 EMA
+    bars.append([bars[-1][0] + 3600, p, p + 0.5, p - 0.5, p])
+    _closes, lines = styles._ema_lines(bars)
+    assert lines[1][-1] < lines[1][-2]  # it dipped for one candle
+    assert leave(styles.EMA, bars, 1, 5) == ""

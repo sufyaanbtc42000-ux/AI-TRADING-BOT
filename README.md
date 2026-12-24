@@ -138,7 +138,7 @@ counts its limits afresh, and opens nothing on a real account without that line.
 | `nitro` | 15 min | Breakouts beyond the last 20 candles. Many trades, closed after 8 hours at most | 2% |
 | `moderate` | 1 hour | 20/50 EMA cross in the direction of the 200 EMA, held until the cross turns | 1% |
 | `sniper` | 4 hours | A pullback that ends inside a strong trend. Few trades, target three times the stop | 0.5% |
-| `ema` | 1 hour | BTC and gold only. Trades when five EMAs come into line: the 55 turns (changes colour), the 20 is beyond the 200, and the price is beyond the 233 and the 987. Leaves when the 55 turns back or the 20 crosses the 200 | 1% |
+| `ema` | 1 hour | BTC and gold only. Trades when five EMAs come into line: the 55 turns (changes colour, measured over three candles), the 20 is beyond the 200, and the price is beyond the 233 and the 987. Leaves when the 55 turns back or the 20 crosses the 200 | 1% |
 
 Every trade is sent with its stop-loss, which rests with the broker and works
 while this PC is off. The risk shares and the list of coins are in the `[mt5]`
