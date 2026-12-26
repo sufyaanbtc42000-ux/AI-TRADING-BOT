@@ -790,3 +790,22 @@ def test_one_candle_against_the_trend_does_not_change_the_55s_colour():
     _closes, lines = styles._ema_lines(bars)
     assert lines[1][-1] < lines[1][-2]  # it dipped for one candle
     assert leave(styles.EMA, bars, 1, 5) == ""
+
+
+def test_the_metatrader_bot_has_its_own_autostart(tmp_path, monkeypatch, capsys):
+    from bot import windows
+
+    monkeypatch.setattr(windows.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(windows, "startup_line", lambda path: f"@{path}".encode())
+    monkeypatch.setattr(windows, "STARTUP_FILE", "ai-trading-bot.bat")
+    (tmp_path / "start-mt5.bat").write_text("")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli.sys, "argv", ["bot", "autostart", "mt5"])
+    cli.main()
+    assert (tmp_path / "ai-trading-bot-mt5.bat").read_bytes() == f"@{tmp_path / 'start-mt5.bat'}".encode()
+    assert not (tmp_path / "ai-trading-bot.bat").exists()
+    lines = (config.ROOT / "autostart-mt5.bat").read_text().splitlines()
+    assert lines[lines.index(":off") + 1] == (
+        'del "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\ai-trading-bot-mt5.bat" 2>nul'
+    )

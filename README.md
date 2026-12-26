@@ -182,6 +182,17 @@ These trades break the rules they were tested with, so expect them to do worse.
 Switching something off stops new trades only. Open trades keep their stop-loss
 and are still closed by their own rules. A switch takes effect within 15 seconds.
 
+### Keeping the MetaTrader 5 bot running
+
+- Run `autostart-mt5.bat` once. From then on the bot starts whenever you sign in to
+  Windows, and it opens MetaTrader 5 itself (`autostart-mt5.bat off` undoes it).
+- After a restart, such as a Windows update, nothing runs until someone signs in. To
+  have the PC sign in by itself, press Win+R, run `netplwiz`, and untick "Users must
+  enter a user name and password". Anyone who can switch the PC on is then signed in.
+- To start again after a power cut, turn on "Restore on AC power loss" (or a similar
+  name) in the PC's BIOS setup.
+- In MetaTrader 5, tick "Save password" when signing in, and leave Algo Trading on.
+
 ## Updating
 
 Stop the bot with Ctrl+C, run `update.bat`, then run `start.bat` again. It gets

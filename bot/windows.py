@@ -24,14 +24,15 @@ def startup_line(start_bat: str, encoding: str = "oem") -> bytes:
         ) from None
 
 
-def autostart(folder: Path) -> str:
+def autostart(folder: Path, script: str = "start.bat") -> str:
     """Start `folder`'s start.bat whenever the user signs in to Windows.
     autostart.bat turns it off again by itself: that must work even if Python does not."""
     appdata = os.environ.get("APPDATA")
     if sys.platform != "win32" or not appdata:
         raise ConfigError("Autostart is for Windows only.")
     try:
-        (Path(appdata) / STARTUP_FILE).write_bytes(startup_line(str(folder / "start.bat")))
+        name = STARTUP_FILE if script == "start.bat" else STARTUP_FILE.replace(".bat", "-mt5.bat")
+        (Path(appdata) / name).write_bytes(startup_line(str(folder / script)))
     except OSError as e:
         raise ConfigError(f"Could not turn autostart on: {e}") from None
     return "Autostart is on: the bot will start when you sign in to Windows."

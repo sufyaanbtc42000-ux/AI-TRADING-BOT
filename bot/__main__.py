@@ -526,12 +526,13 @@ def cmd_stopped(_cfg, _args) -> None:
         sys.exit(EXIT_RUNNING)
 
 
-def cmd_autostart(_cfg, _args) -> None:
+def cmd_autostart(_cfg, args) -> None:
     """For autostart.bat, which runs this from the bot's folder."""
     # That folder's path is taken as the user sees it: a network drive keeps its
     # letter, which Command Prompt needs.
     here = Path.cwd()
-    print(autostart(here if (here / "start.bat").exists() else config.ROOT))
+    script = "start-mt5.bat" if getattr(args, "which", "") == "mt5" else "start.bat"
+    print(autostart(here if (here / script).exists() else config.ROOT, script))
 
 
 def cmd_telegram_id(_cfg: config.Config, _args) -> None:
@@ -563,7 +564,8 @@ def main() -> None:
     add("mt5", cmd_mt5, "trade your MetaTrader 5 account")
     add("mt5-check", cmd_mt5_check, "test MetaTrader 5, your broker's symbols and Telegram")
     add("stopped", cmd_stopped, "check that the bot is not running")
-    add("autostart", cmd_autostart, "start the bot when you sign in to Windows")
+    sub = add("autostart", cmd_autostart, "start the bot when you sign in to Windows")
+    sub.add_argument("which", nargs="?", choices=["spot", "mt5"], default="spot")
     sub = add("resolve", cmd_resolve, "unfreeze a symbol after checking the exchange")
     sub.add_argument("symbol")
     choice = sub.add_mutually_exclusive_group()
