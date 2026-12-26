@@ -138,6 +138,7 @@ counts its limits afresh, and opens nothing on a real account without that line.
 | `nitro` | 15 min | Breakouts beyond the last 20 candles. Many trades, closed after 8 hours at most | 2% |
 | `moderate` | 1 hour | 20/50 EMA cross in the direction of the 200 EMA, held until the cross turns | 1% |
 | `sniper` | 4 hours | A pullback that ends inside a strong trend. Few trades, target three times the stop | 0.5% |
+| `ema` | 1 hour | BTC and gold only. Trades when five EMAs come into line: the 55 turns (changes colour, measured over three candles), the 20 is beyond the 200, and the price is beyond the 233 and the 987. Leaves when the 55 turns back or the 20 crosses the 200 | 1% |
 
 Every trade is sent with its stop-loss, which rests with the broker and works
 while this PC is off. The risk shares and the list of coins are in the `[mt5]`
@@ -157,14 +158,40 @@ Send these to your Telegram bot. Only the chat in `.env` is obeyed.
 | Message | What it does |
 | --- | --- |
 | `/status` | Account, open trades and all switches |
-| `/off nitro` , `/on nitro` | A style: `nitro`, `moderate` or `sniper` |
+| `/off nitro` , `/on nitro` | A style: `nitro`, `moderate`, `sniper` or `ema` |
 | `/off gold` , `/off crypto` | A group of assets |
 | `/off BTCUSD` | One symbol |
 | `/on all` | Everything back on |
 | `/pause` , `/resume` | Stop or allow all new trades |
+| `/yes 3` , `/no 3` | Answer question 3 (see below) |
+| `/off ask` , `/on ask` | Stop or allow those questions |
+
+Every trade message names the style that took it, and `/status` shows for each
+style what it holds and where it is looking for a trade.
+
+**Setups that nearly fit.** When a setup breaks exactly the kind of rule that is a
+judgement call, the bot asks you instead of skipping it: a breakout or a cross
+just on the wrong side of the longer average (by less than half an ATR), a shallow pullback, a spread or a price move up to one
+and a half times the limit, or a smallest trade that risks up to one and a half
+times the style's share. It sends the trade with its stop-loss and risk; `/yes`
+takes it, `/no` or ten minutes of silence leaves it. A yes never overrides the
+account limits, a pause or a switch, and it lapses when the next candle finishes.
+If the price or the spread has got worse since the question, the yes is not carried out.
+These trades break the rules they were tested with, so expect them to do worse.
 
 Switching something off stops new trades only. Open trades keep their stop-loss
 and are still closed by their own rules. A switch takes effect within 15 seconds.
+
+### Keeping the MetaTrader 5 bot running
+
+- Run `autostart-mt5.bat` once. From then on the bot starts whenever you sign in to
+  Windows, and it opens MetaTrader 5 itself (`autostart-mt5.bat off` undoes it).
+- After a restart, such as a Windows update, nothing runs until someone signs in. To
+  have the PC sign in by itself, press Win+R, run `netplwiz`, and untick "Users must
+  enter a user name and password". Anyone who can switch the PC on is then signed in.
+- To start again after a power cut, turn on "Restore on AC power loss" (or a similar
+  name) in the PC's BIOS setup.
+- In MetaTrader 5, tick "Save password" when signing in, and leave Algo Trading on.
 
 ## Updating
 

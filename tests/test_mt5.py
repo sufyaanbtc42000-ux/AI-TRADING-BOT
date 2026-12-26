@@ -190,7 +190,7 @@ def test_a_trade_risks_the_share_of_its_style_and_carries_stop_and_target(rig):
     gold = [s for s in rig.opened() if s[1] == GOLD]
     assert gold == [("open", GOLD, 1, 1.0, 98.1, 104.1, magic(NITRO), 0)]  # 2% of 10,000 / (2.0 * 100)
     said = "\n".join(rig.said)
-    assert f"BUY 1 {GOLD}" in said and "risk about 200.00 USD" in said
+    assert f"NITRO took a trade: BUY 1 {GOLD}" in said and "risk about 200.00 USD" in said
 
 
 def test_each_style_has_its_own_share(rig):
@@ -250,7 +250,7 @@ def test_switches_from_telegram(rig):
     rig.tick()
     assert rig.bot.off("nitro") and rig.bot.off("gold") and rig.bot.off("BTCUSD")
     assert {s[6] for s in rig.opened()} == {magic(SNIPER)} and GOLD not in {s[1] for s in rig.opened()}
-    assert any("Styles: nitro OFF, moderate on, sniper on" in s for s in rig.said)
+    assert any("Styles: nitro OFF, moderate on, sniper on, ema on" in s for s in rig.said)
     rig.type("/on all")
     rig.type("/off crypto")
     rig.tick()
@@ -538,3 +538,287 @@ def test_a_fault_after_the_account_answered_is_still_an_outage(rig, monkeypatch)
             rig.bot._outage(e)
         clock[0] += 200
     assert sum("has not answered" in s for s in rig.said) == 1
+
+
+# Who trades, who looks, and asking first ---------------------------------------
+
+
+def test_status_says_which_style_holds_what_and_which_is_looking(rig):
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.bot.store.set(**{"off:crypto": "1", "off:sniper": "1"})
+    rig.tick()
+    said = rig.bot.status()
+    assert f"NITRO (15m candles): holds {GOLD} long 1 from 100.1, stop 98.1" in said
+    assert f"MODERATE (1h candles): looking for a trade on {GOLD}" in said
+    assert "SNIPER (4h candles): not looking: switched off" in said
+    assert f"NITRO (15m candles): holds {GOLD} long 1 from 100.1, stop 98.1; not on ETHUSD, SOLUSD, XRPUSD (switched off)" in said
+    rig.bot.command("/on crypto")
+    assert f"MODERATE (1h candles): looking for a trade on {GOLD}, ETHUSD, SOLUSD, XRPUSD" in rig.bot.status()
+    assert "NITRO (15m candles): holds" in rig.bot.status() and "; looking for a trade on ETHUSD" in rig.bot.status()
+
+
+def test_a_setup_that_nearly_fits_is_put_to_the_owner_and_taken_on_a_yes(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"moderate": Setup(-1, 2.0, 0, "the price is on the wrong side of the 200-candle average")}
+    rig.tick()
+    assert rig.opened() == []
+    asked = rig.said[-1]
+    assert asked.startswith(f"MODERATE asks: SELL SHORT 0.5 {GOLD} at about 100?")
+    assert "wrong side of the 200-candle average" in asked and "/yes 1" in asked and "risk about 100.00 USD" in asked
+    assert "question 1" in rig.bot.status()
+    rig.tick(new_candle=False)
+    assert rig.opened() == [] and sum("asks" in s for s in rig.said) == 1  # asked once
+    rig.type("/yes 1")
+    rig.tick(new_candle=False)
+    assert len(rig.opened()) == 1 and rig.opened()[0][3] == 0.5
+    assert any("MODERATE took a trade with your yes" in s for s in rig.said)
+    assert "no open question" in rig.bot.command("/yes 1")  # a second yes buys nothing more
+    assert len(rig.opened()) == 1
+
+
+def test_no_and_silence_leave_the_setup(rig, monkeypatch):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "the breakout goes against the 50-candle average")}
+    rig.tick()
+    assert "Left it" in rig.bot.command("/no")  # the only open question needs no number
+    assert rig.bot.questions == {} and rig.opened() == []
+    rig.tick()
+    clock = [mt5_module.time.monotonic() + 601]
+    monkeypatch.setattr(mt5_module.time, "monotonic", lambda: clock[0])
+    assert "lapsed" in rig.bot.command("/yes 2") and rig.opened() == []
+
+
+def test_a_yes_does_not_override_the_account_limits_or_a_newer_candle(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "the breakout goes against the 50-candle average")}
+    rig.tick()
+    rig.bot.store.set(halted="paused by you")
+    assert "Not taken" in rig.bot.command("/yes 1") and "paused by you" in rig.said[-1] + rig.bot.command("/status")
+    rig.bot.store.set(halted="")
+    rig.tick()  # asks again, about the new candle
+    rig.candle += 1  # and another candle finishes before the answer
+    assert "a new candle has finished since" in rig.bot.command("/yes 2")
+    rig.tick(new_candle=False)
+    rig.terminal.price[GOLD] = (103.0, 103.1)  # the price ran away
+    assert "no longer where the signal was" in rig.bot.command("/yes 3")
+    rig.terminal.price[GOLD] = (100.95, 101.5)  # rules broken that the question did not name
+    said = rig.bot.command("/yes 3")
+    assert "since you were asked, the price has already moved 75%" in said and "the spread is wide" in said
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.terminal.down = True
+    assert "send /yes 3 again" in rig.bot.command("/yes 3")
+    rig.terminal.down = False
+    rig.terminal.login = 8  # MetaTrader was signed in to another account
+    assert "another account" in rig.bot.command("/yes 3") and rig.bot.questions == {}
+    assert rig.opened() == []
+
+
+def test_a_yes_after_a_refusal_that_passed_still_works_once(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly")}
+    rig.tick()
+    rig.terminal.price[GOLD] = (103.0, 103.1)
+    assert "again until it lapses" in rig.bot.command("/yes 1")
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    assert "Taking it" in rig.bot.command("/yes 1")
+    assert "no open question" in rig.bot.command("/yes 1") and len(rig.opened()) == 1
+
+
+def test_a_yes_meets_a_loss_limit_reached_since_the_last_round(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly")}
+    rig.tick()
+    rig.terminal.equity = 9_600.0
+    assert "daily loss limit" in rig.bot.command("/yes 1") and rig.opened() == []
+
+
+def test_status_does_not_say_looking_where_a_style_cannot_trade(rig):
+    rig.terminal.hedging = False
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert f"MODERATE (1h candles): not on {GOLD} (another trade is open there)" in rig.bot.status()
+    rig.terminal.allowed = False
+    rig.tick(new_candle=False)
+    assert "SNIPER (4h candles): not looking: MetaTrader does not let the bot trade" in rig.bot.status()
+
+
+def test_small_breaches_of_the_entry_rules_are_asked_about(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.terminal.price[GOLD] = (100.0, 100.5)  # spread 25% of the stop: the limit is 20%, asked up to 30%
+    rig.tick()
+    assert "the spread is wide (25% of the stop distance)" in rig.said[-1] and rig.opened() == []
+    rig.terminal.price[GOLD] = (101.1, 101.2)  # moved 60% of the stop: the limit is 50%, asked up to 75%
+    rig.tick()
+    assert "already moved 60% of the stop distance" in rig.said[-1]
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.terminal.volume_min, rig.bot.names = 1.3, {}  # the smallest trade risks 260, the style may 200
+    rig.tick()
+    assert "the smallest trade the broker allows risks 260.00 USD, more than the 200.00" in rig.said[-1]
+    rig.bot.command("/yes 3")
+    assert [s[3] for s in rig.opened()] == [1.3]
+
+
+def test_asking_can_be_switched_off(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    assert "nearly fit: OFF" in rig.bot.command("/off ask")
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "the breakout goes against the 50-candle average")}
+    rig.tick()
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.terminal.price[GOLD] = (100.0, 100.5)
+    rig.tick()
+    assert rig.opened() == [] and rig.bot.questions == {} and not any("asks" in s for s in rig.said)
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.terminal.volume_min, rig.bot.names = 1.3, {}
+    rig.tick()
+    assert "Skipped a nitro" in rig.said[-1] and "smallest trade" in rig.said[-1]
+    rig.bot.command("/on all")
+    assert rig.bot.off("ask")  # "all" is about what is traded
+
+
+def test_the_styles_mark_a_setup_that_breaks_one_rule():
+    against = flat()
+    for b in against[-30:-1]:
+        b[1], b[2], b[3], b[4] = 90.0, 91.0, 89.0, 90.0  # the 50-candle average is still near 93
+    against[-1] = [against[-1][0], 90.0, 93.5, 90.0, 92.9]  # a breakout upwards, just below it
+    nitro = setup(NITRO, against)
+    assert nitro.side == 1 and nitro.doubt == "the breakout is just on the wrong side of the 50-candle average"
+    against[-1] = [against[-1][0], 90.0, 92.0, 90.0, 91.5]  # far below it: no setup at all
+    assert setup(NITRO, against) is None
+    clean = flat()
+    clean[-1] = [clean[-1][0], 100, 104, 100, 103.5]
+    assert setup(NITRO, clean).doubt == ""
+
+
+# The EMA style ----------------------------------------------------------------
+
+
+def _trend(up=True, n=3000):
+    """A long slide, then a rise that lifts the price over every line one after another."""
+    bars, price = [], 200.0
+    for i in range(n):
+        price += -0.02 if i < n - 300 else 0.12
+        p = price if up else 400.0 - price
+        bars.append([i * 3600, p, p + 0.5, p - 0.5, p])
+    return bars
+
+
+def test_the_ema_style_trades_the_candle_on_which_all_five_lines_come_into_line():
+    for up in (True, False):
+        bars, found = _trend(up), []
+        for end in range(2500, len(bars) + 1):
+            plan = setup(styles.EMA, bars[:end])
+            if plan:
+                found.append((end, plan))
+        # Asked once when only the 987 EMA is still in the way, then one clean signal.
+        assert [bool(p.doubt) for _e, p in found] == [True, False]
+        assert "golden 987 EMA" in found[0][1].doubt
+        end, plan = found[1]
+        assert plan.side == (1 if up else -1) and plan.target == 0 and plan.stop > 0
+        closes, lines = styles._ema_lines(bars[:end])
+        assert all((closes[-1] - line[-1]) * plan.side > 0 for line in (lines[3], lines[4]))  # 233 and 987
+        assert leave(styles.EMA, bars[:end], plan.side, 5) == ""
+    assert setup(styles.EMA, _trend()[:2499]) is None  # too few candles for the 987 EMA
+
+
+def test_the_ema_style_leaves_when_the_55_changes_colour():
+    bars = _trend()
+    for i in range(3):
+        p = bars[-1][4] - 8.0
+        bars.append([bars[-1][0] + 3600, p, p + 0.5, p - 0.5, p])
+    assert leave(styles.EMA, bars, 1, 5) == "the 55 EMA changed colour"
+
+
+def test_the_ema_style_keeps_to_gold_and_btc_whatever_the_movers_are(rig):
+    rig.plans = {"ema": Setup(1, 2.0, 0)}
+    rig.tick()
+    assert "BTCUSD" not in rig.bot.movers
+    assert sorted(s[1] for s in rig.opened()) == ["BTCUSD", GOLD]
+    assert all(s[3] == 0.5 for s in rig.opened())  # 1% of 10,000 over a 2.0 stop
+    assert f"EMA took a trade: BUY 0.5 {GOLD}" in "\n".join(rig.said)
+    said = rig.bot.status()
+    assert "EMA (1h candles): holds" in said and "ETHUSD" not in said.split("EMA (1h")[1].split("\n")[0]
+    assert rig.terminal.open_positions[0].magic == MAGIC + 4
+    rig.bot.command("/off ema")
+    assert "EMA (1h candles): holds" in rig.bot.status() and "Styles: nitro on, moderate on, sniper on, ema OFF" in rig.bot.status()
+
+
+def test_the_ema_style_finds_btc_even_when_it_is_not_on_the_movers_list(rig):
+    rig.bot.cfg = dataclasses.replace(rig.bot.cfg, mt5=dataclasses.replace(rig.bot.cfg.mt5, crypto=["ETHUSD"]))
+    rig.bot.m = rig.bot.cfg.mt5
+    rig.plans = {"ema": Setup(-1, 2.0, 0)}
+    rig.tick()
+    assert sorted(s[1] for s in rig.opened()) == ["BTCUSD", GOLD]
+
+
+def test_the_ema_style_says_so_when_metatrader_has_too_few_candles(rig, monkeypatch):
+    monkeypatch.setattr(mt5_module, "enough", lambda style, bars: style.name != "ema")
+    rig.bars = rig.terminal.bars = lambda symbol, tf, count: (
+        FakeTerminal.bars(rig.terminal, symbol, tf, count) if count == 25 else [[rig.candle, 100, 101, 99, 100.0]] * 2
+    )
+    rig.plans = {"ema": Setup(1, 2.0, 0)}
+    rig.tick()
+    assert rig.opened() == [] and sum("EMA cannot trade" in s for s in rig.said) == 2
+    monkeypatch.setattr(mt5_module, "enough", lambda style, bars: True)
+    rig.tick(new_candle=False)  # the same candle still counts once the history is there
+    assert len(rig.opened()) == 2
+
+
+def test_the_ema_style_goes_first_and_reads_only_its_own_symbols(rig):
+    asked = []
+    whole = rig.terminal.bars
+    rig.terminal.bars = lambda s, tf, n: asked.append((s, n)) or whole(s, tf, n)
+    rig.plans = {"ema": Setup(1, 2.0, 0), "nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert {s for s, n in asked if n == 3000} == {GOLD, "BTCUSD"}
+    assert [s[6] - MAGIC for s in rig.opened() if s[1] == GOLD] == [4, 1]
+
+
+def test_the_ema_exits_work_with_a_short_history():
+    bars = _trend()[-700:]
+    for _ in range(3):
+        p = bars[-1][4] - 8.0
+        bars.append([bars[-1][0] + 3600, p, p + 0.5, p - 0.5, p])
+    assert leave(styles.EMA, bars, 1, 5) == "the 55 EMA changed colour"
+
+
+def test_one_candle_against_the_trend_does_not_change_the_55s_colour():
+    bars = _trend()
+    p = bars[-1][4] - 5.0  # one close below the 55 EMA
+    bars.append([bars[-1][0] + 3600, p, p + 0.5, p - 0.5, p])
+    _closes, lines = styles._ema_lines(bars)
+    assert lines[1][-1] < lines[1][-2]  # it dipped for one candle
+    assert leave(styles.EMA, bars, 1, 5) == ""
+
+
+def test_the_metatrader_bot_has_its_own_autostart(tmp_path, monkeypatch, capsys):
+    from bot import windows
+
+    monkeypatch.setattr(windows.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(windows, "startup_line", lambda path: f"@{path}".encode())
+    monkeypatch.setattr(windows, "STARTUP_FILE", "ai-trading-bot.bat")
+    (tmp_path / "start-mt5.bat").write_text("")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli.sys, "argv", ["bot", "autostart", "mt5"])
+    cli.main()
+    assert (tmp_path / "ai-trading-bot-mt5.bat").read_bytes() == f"@{tmp_path / 'start-mt5.bat'}".encode()
+    assert not (tmp_path / "ai-trading-bot.bat").exists()
+    lines = (config.ROOT / "autostart-mt5.bat").read_text().splitlines()
+    assert lines[lines.index(":off") + 1] == (
+        'del "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\ai-trading-bot-mt5.bat" 2>nul'
+    )
+
+
+def test_the_window_shows_a_scan_now_and_then(rig, monkeypatch, caplog):
+    clock = [1000.0]
+    monkeypatch.setattr(mt5_module.time, "monotonic", lambda: clock[0])
+    with caplog.at_level("INFO", logger="bot"):
+        rig.tick()
+        rig.tick()
+        clock[0] += 601
+        rig.tick()
+    scans = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Scan done.")]
+    assert len(scans) == 2 and "NITRO (15m candles): looking for a trade on" in scans[0]
+    assert "Styles:" not in scans[0]

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from .config import Config
 from .store import Store
-from .styles import BARS, STYLES, Style, leave, setup
+from .styles import STYLES, Style, enough, leave, setup
 from .telegram import Telegram
 from .terminal import BAD_FILLING, DONE, FILLINGS, MARKET_CLOSED, UNCLEAR
 from .terminal import Account, Mt5Error, Position, Symbol
@@ -24,11 +24,16 @@ MAGIC = 5152000  # a position's "magic number" tells whose it is: this plus the 
 MOVERS_SECONDS = 4 * 3600
 OUTAGE_SECONDS = 300
 LATE_ENTRY = 0.5  # no entry once the price has run this share of the stop distance already
+NEARLY = 1.5  # a limit broken by less than this factor is put to the owner as a question
+ASK_SECONDS = 600
+SCAN_SECONDS = 600  # how often the window shows what each style is doing
 DRAWDOWN = "maximum drawdown reached"
 HELP = """Commands:
 /status - account, open trades and switches
-/on NAME, /off NAME - NAME is nitro, moderate, sniper, gold, crypto, a symbol such as BTCUSD, or all
+/on NAME, /off NAME - NAME is nitro, moderate, sniper, ema, gold, crypto, a symbol such as BTCUSD, or all
 /pause, /resume - stop or allow all new trades
+/yes N, /no N - answer question N about a setup that nearly fits
+/off ask - never ask: skip setups that break a rule (/on ask to be asked again)
 Switching something off stops new trades only. Open trades keep their stop-loss."""
 
 
@@ -47,6 +52,10 @@ class Mt5Bot:
         self.down_since: float | None = None
         self.account: Account | None = None
         self.blocked = ""  # why this account may not be traded at all
+        self.questions: dict[int, tuple] = {}  # nearly-right setups waiting for a yes or no
+        self.asked = 0
+        self.scan_at = 0.0
+        self.sent = False  # an order went out during the last _enter
         self.movers_tries = 0
 
     # Loop ---------------------------------------------------------------
@@ -100,6 +109,7 @@ class Mt5Bot:
             self._pick_movers()
         held = {p.symbol for p in positions}
         wanted = [self.names[self.m.gold].name] if self.m.gold in self.names else []
+        wanted += [n for style in STYLES.values() for n in self._own(style)]
         for symbol in dict.fromkeys([*held, *wanted, *self.movers]):
             try:
                 self._trade(symbol, positions, account)
@@ -113,12 +123,16 @@ class Mt5Bot:
             self.telegram.send("MetaTrader 5 answers again.")
         self.down_since = None
         self.telegram.forget("outage")
+        if time.monotonic() >= self.scan_at:  # a sign of life in the window
+            self.scan_at = time.monotonic() + SCAN_SECONDS
+            log.info("Scan done. %s", self.status(switches=False).replace("\n", "\n    "))
 
     def _same_account(self, account: Account) -> None:
         """MetaTrader may be signed in to another account than last time, or than at the
         start. Limits and records belong to one account, and real money needs a yes."""
         name = f"{account.login}@{account.server}"
         if self.store.get("account") != name:
+            self.questions.clear()
             if self.store.get("account"):
                 self.telegram.send(
                     f"MetaTrader 5 is now signed in to {'REAL' if account.real else 'demo'} account "
@@ -140,7 +154,8 @@ class Mt5Bot:
     def _find_symbols(self) -> None:
         """Brokers add their own endings, such as XAUUSD.s or BTCUSD-ECN."""
         offered = [s for s in self.terminal.symbols() if s.tradable]
-        for want in [self.m.gold, *self.m.crypto]:
+        own = [n for style in STYLES.values() for n in style.only if n != "gold"]
+        for want in dict.fromkeys([self.m.gold, *self.m.crypto, *own]):
             # An ending such as ".s", "-ECN", "+" or "m" is the same product. More letters
             # or digits, as in XAUUSD247, make another one.
             fits = [
@@ -152,6 +167,11 @@ class Mt5Bot:
                 self.names[want] = min(fits, key=lambda s: len(s.name))
         if self.m.gold not in self.names:
             self.telegram.send_once("nogold", f"Your broker offers no symbol named {self.m.gold}.")
+
+    def _own(self, style: Style) -> list[str]:
+        """The broker's names of the symbols a style keeps to."""
+        wants = [self.m.gold if n == "gold" else n for n in style.only]
+        return [self.names[w].name for w in wants if w in self.names]
 
     def _symbol(self, name: str) -> Symbol | None:
         return next((s for s in self.names.values() if s.name == name), None)
@@ -201,6 +221,8 @@ class Mt5Bot:
             return "daily loss limit"
         if self.off(style.name) or self.off(group) or self.off(symbol):
             return "switched off"
+        if style.only:
+            return "" if symbol in self._own(style) else "not one of its symbols"
         if group == "crypto" and symbol not in self.movers:
             return "no longer among the biggest movers"
         return ""
@@ -245,6 +267,8 @@ class Mt5Bot:
         verb, names = words[0].lower().split("@")[0], [w.lower() for w in words[1:]]
         if verb == "status":
             return self.status()
+        if verb in ("yes", "no"):
+            return self.answer(names[0] if names else "", verb == "yes")
         if verb == "pause":
             if not self.store.get("halted"):
                 self.store.set(halted="paused by you")
@@ -256,9 +280,9 @@ class Mt5Bot:
             late = self.store.get("loss_day") == self._today()
             return "Resumed, but no new trades today: daily loss limit." if late else "New trades are on."
         if verb in ("on", "off") and names:
-            known = {*STYLES, "gold", "crypto"} | {s.name.lower() for s in self.names.values()}
+            known = {*STYLES, "gold", "crypto", "ask"} | {s.name.lower() for s in self.names.values()}
             if names == ["all"]:
-                names = [*STYLES, "gold", "crypto", *(n for n in known if self.off(n))]
+                names = [*STYLES, "gold", "crypto", *(n for n in known - {"ask"} if self.off(n))]
             unknown = [n for n in names if n not in known]
             if unknown:
                 return f"I do not know {', '.join(unknown)}.\n{HELP}"
@@ -275,6 +299,7 @@ class Mt5Bot:
         singles = [s.name for s in self.names.values() if self.off(s.name)]
         lines = [
             "Styles: " + ", ".join(state(name) for name in STYLES),
+            "Asking you about setups that nearly fit: " + ("OFF" if self.off("ask") else "on"),
             "Assets: " + ", ".join(assets),
             "Crypto movers now: " + (", ".join(self.movers) or "none"),
         ]
@@ -282,25 +307,51 @@ class Mt5Bot:
             lines.append("Switched off one by one: " + ", ".join(singles))
         return "\n".join(lines)
 
-    def status(self) -> str:
+    def status(self, switches: bool = True) -> str:
         lines = []
         if self.account:
             a = self.account
             kind = "REAL" if a.real else "demo"
             lines.append(f"{kind} account {a.login} on {a.server}: equity {a.equity:,.2f} {a.currency}")
         try:
-            for p in self.terminal.positions():
-                style = self._style(p)
-                if style:
-                    way = "long" if p.side > 0 else "short"
-                    lines.append(f"{style.name} {p.symbol} {way} {p.volume:g} from {p.price:g}, stop {p.sl:g}")
+            everything = self.terminal.positions()
+            ours = [p for p in everything if self._style(p)]
         except Mt5Error as e:
+            everything = ours = []
             lines.append(f"Open trades unknown: {e}")
+        gold = self.names.get(self.m.gold)
+        for style in STYLES.values():
+            universe = self._own(style) if style.only else [*([gold.name] if gold else []), *self.movers]
+            held = [p for p in ours if self._style(p) is style]
+            parts = [
+                f"holds {p.symbol} {'long' if p.side > 0 else 'short'} {p.volume:g} from {p.price:g}, stop {p.sl:g}"
+                for p in held
+            ]
+            free = [n for n in universe if n not in {p.symbol for p in held}]
+            a = self.account
+            taken = set() if a is None or a.hedging else {p.symbol for p in everything}
+            stopped = "MetaTrader does not let the bot trade" if a and not (a.trade_allowed and a.connected) else ""
+            looking = [n for n in free if not stopped and n not in taken and not self._allowed(style, n)]
+            if looking:
+                parts.append("looking for a trade on " + ", ".join(looking))
+            whys = {}
+            for n in free:
+                if n not in looking:
+                    why = stopped or ("another trade is open there" if n in taken else self._allowed(style, n))
+                    whys.setdefault(why, []).append(n)
+            if stopped or self.off(style.name) or (len(whys) == 1 and not looking and next(iter(whys)) != "switched off"):
+                parts.append("not looking: " + (stopped or next(iter(whys), "switched off")))
+            else:
+                parts += [f"not on {', '.join(ns)} ({why})" for why, ns in whys.items()]
+            lines.append(f"{style.name.upper()} ({style.timeframe} candles): " + "; ".join(parts or ["nothing to trade"]))
+        waiting = [str(n) for n, q in self.questions.items() if q[0] > time.monotonic()]
+        if waiting:
+            lines.append("Waiting for your /yes or /no on question " + ", ".join(waiting))
         if self.store.get("halted"):
             lines.append(f"New trades are off: {self.store.get('halted')}")
         elif self.store.get("loss_day") == self._today():
             lines.append("New trades are off: daily loss limit, until 00:00 UTC")
-        return "\n".join([*lines, self.switches()])
+        return "\n".join([*lines, *([self.switches()] if switches else [])])
 
     # Risk limits ---------------------------------------------------------
 
@@ -370,12 +421,13 @@ class Mt5Bot:
 
     def _trade(self, symbol: str, positions: list[Position], account: Account) -> None:
         info = self._symbol(symbol)
-        for style in STYLES.values():
+        # A style that keeps to its own symbols is the main one there and goes first.
+        for style in sorted(STYLES.values(), key=lambda s: not s.only):
             mine = [p for p in positions if p.symbol == symbol and self._style(p) is style]
-            if not mine and info is None:
+            if not mine and (info is None or (style.only and symbol not in self._own(style))):
                 continue
             self.terminal.watch(symbol)
-            bars = self.terminal.bars(symbol, style.timeframe, BARS)
+            bars = self.terminal.bars(symbol, style.timeframe, style.bars)
             if not bars:
                 continue
             for pos in mine:
@@ -384,6 +436,16 @@ class Mt5Bot:
                 if why:
                     self._close(pos, info, why)
             key = f"seen:{style.name}:{symbol}"
+            if style.bars > 1000 and len(bars) > 1 and not enough(style, bars):
+                # MetaTrader may still be fetching the history: look again next round.
+                self.telegram.send_once(
+                    f"short:{style.name}:{symbol}",
+                    f"{style.name.upper()} cannot trade {symbol} yet: MetaTrader 5 has only {len(bars)} "
+                    f"of the {style.bars} {style.timeframe} candles it needs. Scroll that chart back in "
+                    "MetaTrader to load more.", 6 * 3600,
+                )
+                continue
+            self.telegram.forget(f"short:{style.name}:{symbol}")
             if self.store.get(key) == str(bars[-1][0]):
                 continue
             # Marked before anything is sent, so one candle can never lead to two orders.
@@ -393,31 +455,45 @@ class Mt5Bot:
             if mine or self._allowed(style, symbol):
                 continue
             plan = setup(style, bars)
+            if plan and plan.doubt and self.off("ask"):
+                continue
             if plan and account.trade_allowed and account.connected:
                 everything = self.terminal.positions()  # with what this round has opened
                 if not account.hedging and any(p.symbol == symbol for p in everything):
                     log.info("%s %s: skipped, this account holds one position per symbol", style.name, symbol)
                     continue
                 ours = [p for p in everything if self._style(p)]
-                self._enter(style, info, plan, bars[-1][4], ours, account)
+                self._enter(style, info, plan, bars[-1][4], ours, account, bars[-1][0])
 
     def _fillings(self, info: Symbol) -> list[int]:
         first = [f for f, bit in ((0, 1), (1, 2)) if info.filling & bit]
         return list(dict.fromkeys([*first, *FILLINGS]))
 
-    def _enter(self, style, info: Symbol, plan, close: float, positions, account: Account) -> None:
+    def _enter(self, style, info: Symbol, plan, close: float, positions, account: Account,
+               bar: int = 0, agreed: tuple | None = None) -> str:
+        """Send the order, or ask the owner first if the setup breaks a rule by a little.
+        Returns why nothing was sent, or an empty string."""
         symbol, tag = info.name, f"{style.name} {info.name}"
+
+        def skip(why: str) -> str:
+            log.info("%s: skipped, %s", tag, why)
+            return why
+
         bid, ask = self.terminal.tick(symbol)
         price = ask if plan.side > 0 else bid
-        if abs(price - close) > plan.stop * LATE_ENTRY:
-            log.info("%s: skipped, the price is no longer where the signal was", tag)
-            return
-        if ask - bid > plan.stop * self.m.max_spread:
-            log.info("%s: skipped, the spread is too wide", tag)
-            return
+        confirmed = agreed is not None
+        doubts = {"setup": plan.doubt} if plan.doubt else {}
+        moved, spread = abs(price - close) / plan.stop, (ask - bid) / plan.stop
+        if moved > LATE_ENTRY * NEARLY:
+            return skip("the price is no longer where the signal was")
+        if moved > LATE_ENTRY:
+            doubts["moved"] = f"the price has already moved {moved:.0%} of the stop distance"
+        if spread > self.m.max_spread * NEARLY:
+            return skip("the spread is too wide")
+        if spread > self.m.max_spread:
+            doubts["spread"] = f"the spread is wide ({spread:.0%} of the stop distance)"
         if plan.stop - (ask - bid) < (info.stops_level + 1) * info.point:
-            log.info("%s: skipped, the stop would be nearer than the broker allows", tag)
-            return
+            return skip("the stop would be nearer than the broker allows")
         sl = round(price - plan.side * plan.stop, info.digits)
         tp = round(price + plan.side * plan.target, info.digits) if plan.target else 0.0
         per_lot = self.terminal.loss_per_lot(symbol, plan.side, price, sl)
@@ -426,45 +502,130 @@ class Mt5Bot:
         budget = account.equity * getattr(self.m, f"risk_{style.name}")
         room = account.equity * self.m.max_open_risk - self._open_risk(positions)
         if room < budget * 0.5:  # the open trades already carry what the account may risk
-            log.info("%s: skipped, the open trades use up the risk the account may carry", tag)
-            return
+            if style.only:
+                self.telegram.send_once(
+                    f"room:{tag}", f"Skipped a {tag} signal: the open trades already use up the "
+                    "risk the account may carry.", 3600,
+                )
+            return skip("the open trades use up the risk the account may carry")
         step = info.volume_step or info.volume_min
         volume = min(math.floor(min(budget, room) / per_lot / step + 1e-9) * step, info.volume_max)
         volume = round(volume, 8)
         if volume < info.volume_min or volume <= 0:
-            self.telegram.send_once(
-                f"small:{tag}", f"Skipped a {tag} signal: the smallest trade the broker allows "
-                f"would risk more than the bot may ({min(budget, room):,.2f} {account.currency}).",
-                24 * 3600,
+            least = per_lot * info.volume_min
+            if least > budget * NEARLY or least > room or (self.off("ask") and not confirmed):
+                self.telegram.send_once(
+                    f"small:{tag}", f"Skipped a {tag} signal: the smallest trade the broker allows "
+                    f"would risk more than the bot may ({min(budget, room):,.2f} {account.currency}).",
+                    24 * 3600,
+                )
+                return "the smallest trade the broker allows would risk too much"
+            volume = info.volume_min
+            doubts["small"] = (
+                f"the smallest trade the broker allows risks {least:,.2f} {account.currency}, "
+                f"more than the {budget:,.2f} this style may"
             )
-            return
         margin = self.terminal.margin(symbol, plan.side, volume, price)
         if margin is None or margin > account.margin_free * 0.5:
             self.telegram.send_once(f"margin:{tag}", f"Skipped a {tag} signal: not enough free margin.")
-            return
+            return "not enough free margin"
+        way = "BUY" if plan.side > 0 else "SELL SHORT"
+        risk, words = per_lot * volume, list(doubts.values())
+        if confirmed:
+            # The yes covers what the question said, not what has gone wrong since.
+            new = [text for kind, text in doubts.items() if kind not in agreed[0]]
+            if new:
+                return "since you were asked, " + " and ".join(new)
+            if risk > agreed[1] * 1.05:
+                return f"the risk has grown to {risk:,.2f} {account.currency} since you were asked"
+        elif doubts:
+            if self.off("ask"):
+                return skip(words[0])
+            self.asked += 1
+            self.questions[self.asked] = (
+                time.monotonic() + ASK_SECONDS, style, info, plan, close, bar,
+                f"{account.login}@{account.server}", (frozenset(doubts), risk),
+            )
+            target = f", target {tp:g}" if tp else ""
+            self.telegram.send(
+                f"{style.name.upper()} asks: {way} {volume:g} {symbol} at about {price:g}?\n"
+                f"It nearly fits, but {' and '.join(words)}.\n"
+                f"Stop-loss {sl:g}{target}, risk about {per_lot * volume:,.2f} {account.currency}\n"
+                f"Send /yes {self.asked} to take it or /no {self.asked} to leave it. "
+                f"Without an answer it lapses in {ASK_SECONDS // 60} minutes."
+            )
+            return ""
         answer = None
+        self.sent = True
         for filling in self._fillings(info):
             answer = self.terminal.open(symbol, plan.side, volume, price, sl, tp, magic(style), style.name, filling)
             if answer is None or answer.code != BAD_FILLING:
                 break
-        way = "BUY" if plan.side > 0 else "SELL SHORT"
         if answer is not None and answer.code in DONE:
             target = f", target {tp:g}" if tp else ""
+            who = f"{style.name.upper()} took a trade" + (" with your yes" if confirmed else "")
             self.telegram.send(
-                f"{way} {volume:g} {symbol} at about {price:g} ({style.name})\n"
+                f"{who}: {way} {volume:g} {symbol} at about {price:g}\n"
                 f"Stop-loss {sl:g}{target}, risk about {per_lot * volume:,.2f} {account.currency}"
             )
-        elif answer is None or answer.code in UNCLEAR:
+            return ""
+        if answer is None or answer.code in UNCLEAR:
             self.telegram.send(
                 f"ACTION NEEDED: no clear answer to a {tag} order ({way} {volume:g}). If it went "
                 "through, it carries its stop-loss and the bot will manage it. Check MetaTrader."
             )
-        elif answer.code == MARKET_CLOSED:
-            log.info("%s: the market is closed", tag)
-        else:
-            self.telegram.send_once(
-                f"refused:{tag}", f"The broker refused a {tag} order: {answer.comment} ({answer.code})", 3600
-            )
+            return "there was no clear answer to the order"
+        if answer.code == MARKET_CLOSED:
+            return skip("the market is closed")
+        self.telegram.send_once(
+            f"refused:{tag}", f"The broker refused a {tag} order: {answer.comment} ({answer.code})", 3600
+        )
+        return f"the broker refused the order: {answer.comment}"
+
+    def answer(self, number: str, yes: bool) -> str:
+        """The owner's /yes or /no to a question the bot asked."""
+        self.questions = {n: q for n, q in self.questions.items() if q[0] > time.monotonic()}
+        if not number and len(self.questions) == 1:
+            number = str(next(iter(self.questions)))
+        question = self.questions.get(int(number)) if number.isdigit() else None
+        if question is None:
+            return "There is no open question with that number. It may have lapsed."
+        _until, style, info, plan, close, bar, asked_on, agreed = question
+        tag = f"{style.name} {info.name}"
+        if not yes:
+            del self.questions[int(number)]
+            return f"Left it: {tag}."
+        try:
+            account, everything = self.terminal.account(), self.terminal.positions()
+            newest = self.terminal.bars(info.name, style.timeframe, 1)
+        except Mt5Error:
+            return f"MetaTrader 5 did not answer. Not taken yet: send /yes {number} again."
+        if f"{account.login}@{account.server}" != asked_on:
+            self.questions.clear()
+            return f"Not taken ({tag}): MetaTrader is signed in to another account than when you were asked."
+        self.account = account
+        self._same_account(account)
+        self._limits(account)
+        ours = [p for p in everything if self._style(p)]
+        why = self._allowed(style, info.name)
+        if not newest or newest[-1][0] != bar:
+            del self.questions[int(number)]
+            return f"Not taken ({tag}): a new candle has finished since."
+        if not why and any(p.symbol == info.name and self._style(p) is style for p in ours):
+            why = "this style already holds a trade there"
+        if not why and not account.hedging and any(p.symbol == info.name for p in everything):
+            why = "this account holds one position per symbol"
+        if not why and not (account.trade_allowed and account.connected):
+            why = "MetaTrader does not let the bot trade right now"
+        self.sent = False
+        try:
+            why = why or self._enter(style, info, plan, close, ours, account, bar, agreed)
+        finally:
+            if self.sent:  # never a second order from one yes
+                self.questions.pop(int(number), None)
+        if why and not self.sent:
+            return f"Not taken ({tag}): {why}. You can send /yes {number} again until it lapses."
+        return f"Not taken ({tag}): {why}." if why else f"Taking it: {tag}."
 
     def _close(self, pos: Position, info: Symbol | None, why: str) -> None:
         bid, ask = self.terminal.tick(pos.symbol)
