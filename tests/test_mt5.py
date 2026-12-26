@@ -809,3 +809,16 @@ def test_the_metatrader_bot_has_its_own_autostart(tmp_path, monkeypatch, capsys)
     assert lines[lines.index(":off") + 1] == (
         'del "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\ai-trading-bot-mt5.bat" 2>nul'
     )
+
+
+def test_the_window_shows_a_scan_now_and_then(rig, monkeypatch, caplog):
+    clock = [1000.0]
+    monkeypatch.setattr(mt5_module.time, "monotonic", lambda: clock[0])
+    with caplog.at_level("INFO", logger="bot"):
+        rig.tick()
+        rig.tick()
+        clock[0] += 601
+        rig.tick()
+    scans = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Scan done.")]
+    assert len(scans) == 2 and "NITRO (15m candles): looking for a trade on" in scans[0]
+    assert "Styles:" not in scans[0]

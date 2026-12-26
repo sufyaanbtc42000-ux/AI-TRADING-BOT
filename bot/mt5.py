@@ -26,6 +26,7 @@ OUTAGE_SECONDS = 300
 LATE_ENTRY = 0.5  # no entry once the price has run this share of the stop distance already
 NEARLY = 1.5  # a limit broken by less than this factor is put to the owner as a question
 ASK_SECONDS = 600
+SCAN_SECONDS = 600  # how often the window shows what each style is doing
 DRAWDOWN = "maximum drawdown reached"
 HELP = """Commands:
 /status - account, open trades and switches
@@ -53,6 +54,7 @@ class Mt5Bot:
         self.blocked = ""  # why this account may not be traded at all
         self.questions: dict[int, tuple] = {}  # nearly-right setups waiting for a yes or no
         self.asked = 0
+        self.scan_at = 0.0
         self.sent = False  # an order went out during the last _enter
         self.movers_tries = 0
 
@@ -121,6 +123,9 @@ class Mt5Bot:
             self.telegram.send("MetaTrader 5 answers again.")
         self.down_since = None
         self.telegram.forget("outage")
+        if time.monotonic() >= self.scan_at:  # a sign of life in the window
+            self.scan_at = time.monotonic() + SCAN_SECONDS
+            log.info("Scan done. %s", self.status(switches=False).replace("\n", "\n    "))
 
     def _same_account(self, account: Account) -> None:
         """MetaTrader may be signed in to another account than last time, or than at the
@@ -302,7 +307,7 @@ class Mt5Bot:
             lines.append("Switched off one by one: " + ", ".join(singles))
         return "\n".join(lines)
 
-    def status(self) -> str:
+    def status(self, switches: bool = True) -> str:
         lines = []
         if self.account:
             a = self.account
@@ -346,7 +351,7 @@ class Mt5Bot:
             lines.append(f"New trades are off: {self.store.get('halted')}")
         elif self.store.get("loss_day") == self._today():
             lines.append("New trades are off: daily loss limit, until 00:00 UTC")
-        return "\n".join([*lines, self.switches()])
+        return "\n".join([*lines, *([self.switches()] if switches else [])])
 
     # Risk limits ---------------------------------------------------------
 
