@@ -9,6 +9,7 @@ import pytest
 from bot import __main__ as cli
 from bot import config, mt5 as mt5_module, styles
 from bot.mt5 import DRAWDOWN, MAGIC, Mt5Bot, magic
+from bot.mt5test import SECONDS
 from bot.store import Store
 from bot.styles import MODERATE, NITRO, SNIPER, Setup, leave, setup
 from bot.telegram import Telegram
@@ -32,6 +33,7 @@ class FakeTerminal:
         self.past = []
         self.per_lot = 100.0  # one lot loses this per 1.0 of price
         self.volume_min = 0.01
+        self.running = None  # the candle that is still running, where a test cares how far it has come
 
     def account(self):
         if self.down:
@@ -49,6 +51,12 @@ class FakeTerminal:
         if timeframe == "1h" and count == 25:
             return [[i, 0, 0, 0, 100.0] for i in range(24)] + [[24, 0, 0, 0, 100 * (1 + self.moves[symbol])]]
         return flat()[-count:]
+
+    def forming(self, symbol, timeframe):
+        if self.running is not None:
+            return self.running or None
+        bid = self.price[symbol][0]  # it has only just begun
+        return [self.bars(symbol, timeframe, 1)[-1][0] + SECONDS[timeframe], bid, bid, bid, bid]
 
     def tick(self, symbol):
         return self.price[symbol]
@@ -541,14 +549,22 @@ def test_a_pause_lasts_until_resume_also_on_another_account(rig):
     rig.bot.store.set(paused="")  # as the version before this one kept it
     rig.terminal.login = 10
     rig.tick()
-    assert rig.opened() == []
+    assert rig.opened() == [] and rig.bot.store.get("paused") == ""
+    rig.terminal.equity = 8_400.0  # and the drawdown limit on top of such a pause
+    rig.tick()
+    assert rig.bot.store.get("halted") == DRAWDOWN
+    rig.terminal.login, rig.terminal.equity = 12, 10_000.0
+    rig.tick()
+    assert rig.opened() == [] and rig.bot.store.get("halted") == "paused by you"
     rig.bot.command("/pause")
     rig.bot.command("/resume")
     rig.tick()
     assert len(rig.opened()) == 1
-    rig.bot.store.set(halted=DRAWDOWN)
     rig.terminal.open_positions.clear()
-    rig.terminal.login = 11
+    rig.terminal.equity = 8_400.0  # a drawdown without a pause ends with the account it was on
+    rig.tick()
+    assert rig.bot.store.get("halted") == DRAWDOWN and rig.bot.store.get("paused") == ""
+    rig.terminal.login, rig.terminal.equity = 11, 10_000.0
     rig.tick()
     assert len(rig.opened()) == 2
 

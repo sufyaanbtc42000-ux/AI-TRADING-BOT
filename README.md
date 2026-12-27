@@ -213,7 +213,8 @@ restart it.
 Before a trade, a **bull** and a **bear** argue from that evidence and a **judge** rules:
 
 - A style that clearly lost money in a place (10R in all, or 0.05R per trade in 30 trades or
-  more) is left alone there. If it lost less than that, the bot asks you.
+  more) is left alone there. If it lost less than that in 30 trades or more, the bot asks you
+  at best. Fewer than 30 trades say too little, and then count neither for nor against it.
 - A style whose trades against the longer trend clearly lost money does not trade against it.
 - After ten real trades, the style's own results on your account count as well. Bad ones speak
   against it anywhere, good ones only where the backtest is not against it.

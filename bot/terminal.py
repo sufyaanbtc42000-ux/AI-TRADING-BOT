@@ -149,6 +149,14 @@ class Terminal:
             self._fail(f"No {timeframe} candles for {symbol}")
         return [[int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])] for r in rates]
 
+    def forming(self, symbol: str, timeframe: str) -> list[float] | None:
+        """The candle that is still running, as far as it has come, or None if there is none."""
+        rates = self.mt5.copy_rates_from_pos(symbol, TIMEFRAMES[timeframe], 0, 1)
+        if rates is None or not len(rates):
+            return None
+        r = rates[0]
+        return [int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])]
+
     def most_bars(self) -> int:
         """How many candles MetaTrader hands out at most: "Max. bars in chart" in its options."""
         info = self.mt5.terminal_info()

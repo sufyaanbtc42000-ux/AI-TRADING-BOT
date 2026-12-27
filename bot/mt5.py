@@ -72,6 +72,17 @@ def magic(style: Style) -> int:
     return MAGIC + list(STYLES).index(style.name) + 1
 
 
+def counts(note: dict, first: list, side: int) -> bool:
+    """Whether the candle a trade began in may move its stop-loss: only if the price went
+    further in it after the trade was opened than it had before. That is not known, so no,
+    for a trade whose order this program did not see through."""
+    if "before" not in note:
+        return False
+    if first[0] != note["bar"]:
+        return first[0] > note["bar"]  # a later candle, which the trade has seen all of
+    return ((first[2] if side > 0 else first[3]) - note["before"]) * side > 0
+
+
 def watch_over(seconds: float) -> None:
     """End the whole program unless this is called again in time: it then hangs in a call that
     MetaTrader never answers. start-mt5.bat starts it again."""
@@ -665,7 +676,8 @@ class Mt5Bot:
             self.store.set(peak=repr(equity))
         peak = self.store.number("peak")
         if halted != DRAWDOWN and equity <= peak * (1 - risk.max_drawdown):
-            self.store.set(halted=DRAWDOWN)
+            # A pause that this replaces is still the owner's, also for the version before, which kept it here.
+            self.store.set(halted=DRAWDOWN, paused="1" if halted == PAUSED else self.store.get("paused"))
             self.telegram.send(
                 f"HALTED: equity {equity:,.2f} is {(1 - equity / peak) * 100:.1f}% below its peak. "
                 "No new trades. Open trades keep their stop-loss.\nTo continue, send /resume"
@@ -753,8 +765,9 @@ class Mt5Bot:
         self.store.set(**{key: str(losses)})
 
     def _note(self, ticket: int, **news) -> dict:
-        """What the bot keeps about an open trade: how far its first stop was, whether the
-        stop follows the price, whether it has moved, and why the bot closed the trade."""
+        """What the bot keeps about an open trade: how far the candle it began in had gone by
+        then, how far its first stop was, whether the stop follows the price, whether it has
+        moved, and why the bot closed the trade."""
         notes = json.loads(self.store.get("notes") or "{}")
         note = notes.setdefault(str(ticket), {})
         if news:
@@ -774,8 +787,7 @@ class Mt5Bot:
                 len(since) <= 1 and stop > 0 and lesson and lesson.trail_helps))
         if note["trail"] and self.off("trail"):
             note = self._note(pos.ticket, trail=False)
-        # A yes comes some way into a candle, and what the price did there before it does not count.
-        followed = since[1:] if note.get("late") else since
+        followed = since if since and counts(note, since[0], pos.side) else since[1:]
         if info is None or not note["trail"] or not followed:
             return
         best = max(b[2] for b in followed) if pos.side > 0 else min(b[3] for b in followed)
@@ -993,14 +1005,15 @@ class Mt5Bot:
             ))
             return ""
         answer = None
+        running = self.terminal.forming(symbol, style.timeframe)
         self.sent = True
         for filling in self._fillings(info):
             answer = self.terminal.open(symbol, plan.side, volume, price, sl, tp, magic(style), style.name, filling)
             if answer is None or answer.code != BAD_FILLING:
                 break
         if answer is not None and answer.code in DONE:
-            if confirmed:
-                self._note(answer.ticket, late=True)
+            if running and answer.ticket:
+                self._note(answer.ticket, bar=running[0], before=running[2 if plan.side > 0 else 3])
             target = f", target {tp:g}" if tp else ""
             self.telegram.send(
                 f"{who} took a trade{' with your yes' if confirmed else ''}: {way} {volume:g} {symbol} at about {price:g}\n"

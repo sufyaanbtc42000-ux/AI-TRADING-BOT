@@ -1,6 +1,7 @@
 """The backtest on the broker's prices, what is learnt from it, and the argument about trades."""
 
 import dataclasses
+import json
 import sys
 import types
 
@@ -10,6 +11,7 @@ from test_mt5 import GOLD, FakeTerminal, Rig  # noqa: F401
 from bot import __main__ as cli
 from bot import mt5 as mt5_module, mt5test, styles
 from bot.judge import Lesson, Record, debate
+from bot.mt5 import counts
 from bot.mt5test import MOVERS, Known, Study, Trade, longer_trend, record, simulate, timetable, trailed
 from bot.styles import MODERATE, NITRO, Setup
 from bot.telegram import Message, Telegram
@@ -213,20 +215,22 @@ def test_the_trailing_stop_only_ever_comes_nearer():
 class Market:
     """Gold on a clock: candles that have finished, and a position opened during the next one."""
 
-    def __init__(self, rig, doubt="", late=5):
+    def __init__(self, rig, doubt="", late=5, before=None, side=1):
+        """`before` is how far the running candle had already gone when the trade was opened."""
         self.rig, self.now = rig, 1_000 * QUARTER
-        rig.plans = {"nitro": Setup(1, 2.0, 0, doubt)}
+        rig.plans = {"nitro": Setup(side, 2.0, 0, doubt)}
         rig.bars = rig.terminal.bars = lambda s, tf, n: self.candles
         self.candles = [[self.now - QUARTER, 100, 101, 99, 100.0]]
+        rig.terminal.running = before and [self.now, 100, max(before, 100), min(before, 100), 100.0]
         rig.tick()
         if doubt:
             rig.bot.command("/yes")
         rig.plans = {}
         rig.terminal.open_positions[0] = dataclasses.replace(rig.terminal.open_positions[0], time=self.now + late)
 
-    def finish(self, high, price):
+    def finish(self, high, price, low=99):
         """One more candle finishes, with this high, and the price is there now."""
-        self.candles = [*self.candles, [self.now, 100, high, 99, price]]
+        self.candles = [*self.candles, [self.now, 100, high, low, price]]
         self.now += QUARTER
         self.rig.terminal.price[GOLD] = (price, price + 0.1)
         self.rig.tick()
@@ -273,19 +277,68 @@ def test_a_trade_is_followed_from_its_start_or_not_at_all(rig, tmp_path):
     assert market.position.sl == 98.1
 
 
-def test_what_the_price_did_before_a_late_yes_does_not_move_the_stop(rig, tmp_path):
-    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
-    market = Market(rig, doubt="a shallow pullback", late=300)
-    market.finish(105.0, 104.0)  # the high may have come before the trade was opened
-    assert market.position.sl == 98.1
-    market.finish(104.2, 104.0)
-    assert market.position.sl == pytest.approx(102.2)
+def again(rig):
     rig.terminal.open_positions.clear()
     rig.terminal.price[GOLD] = (100.0, 100.1)
     rig.bot.store.set(**{"seen:nitro:" + GOLD: ""})
-    market = Market(rig, late=600)  # trading paused for a while when the candle began
-    market.finish(105.0, 104.0)
+
+
+def test_what_the_price_did_before_a_trade_was_opened_does_not_move_its_stop(rig, tmp_path):
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
+    # Opened well into a candle: after a late yes, or on a coin that only then became a mover.
+    for doubt in ("a shallow pullback", ""):
+        market = Market(rig, doubt=doubt, late=300, before=105.0)
+        market.finish(105.0, 104.0)  # no higher than it had been before the trade
+        assert market.position.sl == 98.1
+        market.finish(104.2, 104.0)
+        assert market.position.sl == pytest.approx(102.2)
+        again(rig)
+    market = Market(rig, late=300, before=95.0, side=-1)
+    market.finish(101.0, 96.0, low=95.0)  # no lower than it had been before the trade
+    assert market.position.sl == 102.0
+    market.finish(101.0, 96.0, low=95.5)
+    assert market.position.sl == pytest.approx(97.5)
+    again(rig)
+    market = Market(rig, late=600, before=100.4)  # trading paused for a while when the candle began
+    market.finish(105.0, 104.0)  # it went higher with the trade open
     assert market.position.sl == 103.0
+    again(rig)
+    market = Market(rig, late=600, before=99.6, side=-1)
+    market.finish(101.0, 96.0, low=95.0)
+    assert market.position.sl == 97.0
+
+
+def test_a_trade_that_was_not_seen_being_opened_is_followed_from_its_second_candle(rig, tmp_path):
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
+    market = Market(rig)
+    assert json.loads(rig.bot.store.get("notes")) == {str(market.position.ticket): {"bar": market.now, "before": 100.0}}
+    rig.bot.store.set(notes="{}")  # as if the order had got no clear answer
+    market.finish(105.0, 104.0)
+    assert market.position.sl == 98.1
+    market.finish(104.2, 104.0)
+    assert market.position.sl == pytest.approx(102.2)
+    rig.terminal.outcomes[market.position.ticket] = (5.0, "stop-loss")
+    again(rig)
+    market.candles = [[market.now, 100, 101, 99, 100.0]]
+    rig.plans, rig.terminal.running = {"nitro": Setup(1, 2.0, 0)}, []  # MetaTrader has no running candle to show
+    rig.terminal.answers = [Answer(10009, "done"), Answer(10008, "placed"), None]  # then no order's number, then no answer
+    for _ in rig.terminal.answers[:]:
+        rig.tick(new_candle=False)
+        rig.terminal.open_positions.clear()
+        rig.terminal.running = None
+        rig.bot.store.set(**{"seen:nitro:" + GOLD: ""})
+    assert len(rig.opened()) == 4 and rig.bot.store.get("notes") == "{}"
+
+
+def test_only_what_a_candle_did_with_the_trade_open_counts():
+    note = {"bar": 900, "before": 105.0}
+    assert counts(note, [900, 100, 105.5, 99, 104], 1) and not counts(note, [900, 100, 105.0, 99, 104], 1)
+    low = {"bar": 900, "before": 95.0}
+    assert counts(low, [900, 100, 101, 94.5, 96], -1) and not counts(low, [900, 100, 101, 95.0, 96], -1)
+    assert not counts(note, [900, 100, 104.0, 99, 104], 1) and not counts(low, [900, 100, 101, 96.0, 96], -1)
+    assert counts(note, [1800, 100, 101, 99, 100], 1)  # a later candle, when the first is too long ago to be shown
+    assert not counts(note, [0, 100, 110, 99, 100], 1)
+    assert not counts({}, [900, 100, 110, 99, 100], 1)  # opened by the version before this one
 
 
 def test_a_stop_that_has_moved_is_called_a_trailing_stop(rig, tmp_path):
@@ -837,6 +890,15 @@ def test_the_terminal_reads_history_and_moves_stops(metatrader):
     assert terminal.move_stop(pos, 101.0).code == 10010
     assert asked == [{"action": 6, "symbol": GOLD, "position": 7, "sl": 101.0, "tp": 110.0, "magic": 5}]
     assert terminal.shut(pos, 100.0, 1) == Answer(10010, "in part", 0.6, 8)
+
+
+def test_the_running_candle_is_read_as_far_as_it_has_come(metatrader):
+    asked = []
+    metatrader.copy_rates_from_pos = lambda *a: asked.append(a) or [(900, 1.0, 3.0, 0.5, 2.0, 9, 3, 0)]
+    assert Terminal().forming(GOLD, "15m") == [900, 1.0, 3.0, 0.5, 2.0] and asked == [(GOLD, 15, 0, 1)]
+    for nothing in (None, []):
+        metatrader.copy_rates_from_pos = lambda *a: nothing
+        assert Terminal().forming(GOLD, "15m") is None
 
 
 def test_the_spread_comes_from_ticks_and_not_from_the_candles(metatrader, monkeypatch):
