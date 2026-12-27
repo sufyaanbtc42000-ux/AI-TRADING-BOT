@@ -212,10 +212,11 @@ restart it.
 
 Before a trade, a **bull** and a **bear** argue from that evidence and a **judge** rules:
 
-- A style that clearly lost money in a place is left alone there. If it lost only a little,
-  the bot asks you.
+- A style that clearly lost money in a place (0.05R per trade or 10R in all) is left alone
+  there. If it lost less than that, the bot asks you.
 - A style whose trades against the longer trend clearly lost money does not trade against it.
-- After ten real trades, the style's own results on your account count as well.
+- After ten real trades, the style's own results on your account count as well. Bad ones speak
+  against it anywhere, good ones only where the backtest is not against it.
 - When it is close, the bot asks you, with buttons.
 
 They are fixed rules that weigh numbers, not an AI model: they give the same answer every
@@ -249,7 +250,9 @@ it does not, the bot or the PC is not running.
   Windows, and it opens MetaTrader 5 itself (`autostart-mt5.bat off` undoes it).
 - After a restart, such as a Windows update, nothing runs until someone signs in. To
   have the PC sign in by itself, press Win+R, run `netplwiz`, and untick "Users must
-  enter a user name and password". Anyone who can switch the PC on is then signed in.
+  enter a user name and password". If that box is missing, first turn off "only allow
+  Windows Hello sign-in for Microsoft accounts" under Settings, Accounts, Sign-in
+  options. Anyone who can switch the PC on is then signed in.
 - Run `always-on.bat` once: the PC no longer sleeps while it is plugged in, and a laptop
   goes on with its lid closed (`always-on.bat off` undoes it).
 - To start again after a power cut, turn on "Restore on AC power loss" (or a similar

@@ -325,7 +325,14 @@ class Study:
         self.path.parent.mkdir(exist_ok=True)
         draft = self.path.with_suffix(".tmp")
         draft.write_text(json.dumps({"version": VERSION, "servers": servers}), encoding="utf-8")
-        os.replace(draft, self.path)
+        for left in reversed(range(TRIES)):
+            try:
+                os.replace(draft, self.path)
+                break
+            except PermissionError:  # on Windows, while a virus scanner or the bot has the file open
+                if not left:
+                    raise
+                time.sleep(PAUSE)
 
     def about(self, server: str, style: str, place: str) -> Lesson | None:
         known = self.known.get(server)

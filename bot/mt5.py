@@ -6,10 +6,12 @@ this PC is off. The bot's own ledger only holds the switches, the risk limits an
 candle each style has already acted on."""
 
 import dataclasses
+import faulthandler
 import json
 import logging
 import math
 import os
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -32,6 +34,7 @@ SCAN_SECONDS = 600  # how often the window shows what each style is doing
 DRAWDOWN = "maximum drawdown reached"
 OFFLINE_SECONDS = 300  # a broker connection that drops for less than this is not worth a message
 MOMENT = 1.0  # seconds before asking MetaTrader the same thing again
+STUCK_SECONDS = 1800
 EXTRAS = ("ask", "judge", "trail")  # switches that are not about what is traded
 HELP = """Commands:
 /menu - buttons for all of this
@@ -68,6 +71,12 @@ def magic(style: Style) -> int:
     return MAGIC + list(STYLES).index(style.name) + 1
 
 
+def watch_over(seconds: float) -> None:
+    """End the whole program unless this is called again in time: it then hangs in a call that
+    MetaTrader never answers. start-mt5.bat starts it again."""
+    faulthandler.dump_traceback_later(seconds, exit=True, file=sys.__stderr__)
+
+
 class Mt5Bot:
     def __init__(self, cfg: Config, store: Store, terminal, telegram: Telegram, study=None):
         self.cfg, self.m, self.study = cfg, cfg.mt5, study
@@ -101,6 +110,7 @@ class Mt5Bot:
                 log.warning("Could not set the Telegram menu (%s)", type(e).__name__)
         while True:
             started = time.monotonic()
+            watch_over(STUCK_SECONDS)
             try:
                 self.tick()
                 self.telegram.forget("error")
@@ -137,7 +147,7 @@ class Mt5Bot:
         positions = [p for p in self.terminal.positions() if self._style(p)]
         self._report_closed(positions)
         self._limits(account)
-        if not self.names:
+        if not self.names or time.monotonic() >= self.movers_at:
             self._find_symbols()
         if time.monotonic() >= self.movers_at:
             self._pick_movers()
@@ -193,7 +203,7 @@ class Mt5Bot:
             return known and ({k: (v.grade, v.trail_helps) for k, v in known.lessons.items()}, set(known.missing))
 
         before = verdicts()
-        if self.study.load() and self.study.tried:
+        if self.study.load() and self.study.tried and account.server in self.study.known:
             if self.curious or verdicts() != before:
                 self.telegram.send(f"The backtest is done.\n{self.lessons()}")
             self.curious = False
@@ -225,16 +235,23 @@ class Mt5Bot:
         start. Limits and records belong to one account, and real money needs a yes."""
         name = f"{account.login}@{account.server}"
         if self.store.get("account") != name:
+            halted = self.store.get("halted")
+            if halted == DRAWDOWN:  # that was the other account's. A pause is the owner's and stays
+                halted = ""
             self.questions.clear()
+            self.telegram.sent_at.clear()  # what was said about the other account may be news here
             if self.store.get("account"):
                 self.telegram.send(
                     f"MetaTrader 5 is now signed in to {'REAL' if account.real else 'demo'} account "
                     f"{account.login} on {account.server}. The risk limits count afresh from here."
+                    + (" New trades stay off until you send /resume." if halted else "")
                 )
-            self.store.set(account=name, day="", loss_day="", peak="0.0", halted="", tickets="{}",
+            self.store.set(account=name, day="", loss_day="", peak="0.0", halted=halted, tickets="{}",
                            notes="{}", closes="{}")
             self.store.clear("losses:", "cool:")
             self.live = None
+            # Another broker has its own names for the symbols, and its own smallest sizes.
+            self.names, self.movers, self.movers_at, self.movers_tries = {}, [], 0.0, 0
         accepted = os.getenv("I_ACCEPT_LIVE_TRADING_RISK", "").strip().lower() == "yes"
         self.blocked = "" if accepted or not account.real else "real account without your yes"
         if self.blocked:
@@ -248,10 +265,16 @@ class Mt5Bot:
     # Symbols -------------------------------------------------------------
 
     def _find_symbols(self) -> None:
-        """Brokers add their own endings, such as XAUUSD.s or BTCUSD-ECN."""
-        offered = [s for s in self.terminal.symbols() if s.tradable]
+        """Brokers add their own endings, such as XAUUSD.s or BTCUSD-ECN. Done again every
+        few hours, because they also change the smallest sizes, or stop trading for a while."""
+        listed = {s.name: s for s in self.terminal.symbols()}
+        offered = [s for s in listed.values() if s.tradable]
         own = [n for style in STYLES.values() for n in style.only if n != "gold"]
+        before, self.names = self.names, {}
         for want in dict.fromkeys([self.m.gold, *self.m.crypto, *own]):
+            if want in before and before[want].name in listed:
+                self.names[want] = listed[before[want].name]
+                continue
             # An ending such as ".s", "-ECN", "+" or "m" is the same product. More letters
             # or digits, as in XAUUSD247, make another one.
             fits = [
@@ -392,9 +415,9 @@ class Mt5Bot:
             if not self.study or not self.account:
                 return "Not available here."
             self.curious = True
+            self.telegram.forget("study")  # so that a failure is told as well
             if self.study.running:
                 return "The backtest is already running. The result follows."
-            self.telegram.forget("study")
             if not self._start_study(self.account.server):
                 return "It could not be started."
             return "The backtest is running in the background. The result follows, in up to half an hour."
@@ -750,9 +773,11 @@ class Mt5Bot:
                 len(since) <= 1 and stop > 0 and lesson and lesson.trail_helps))
         if note["trail"] and self.off("trail"):
             note = self._note(pos.ticket, trail=False)
-        if info is None or not note["trail"] or not since:
+        # What the price did in a candle before a late yes was carried out does not count.
+        followed = [bar for bar in since if bar[0] + 60 >= pos.time]
+        if info is None or not note["trail"] or not followed:
             return
-        best = max(b[2] for b in since) if pos.side > 0 else min(b[3] for b in since)
+        best = max(b[2] for b in followed) if pos.side > 0 else min(b[3] for b in followed)
         sl = round(trailed(pos.side, pos.price, note["first"], best, pos.sl), info.digits)
         if (sl - pos.sl) * pos.side < info.point:
             return

@@ -1,6 +1,8 @@
 """The MetaTrader 5 mode, against a stand-in for the MetaTrader program."""
 
 import dataclasses
+import subprocess
+import sys
 
 import pytest
 
@@ -454,6 +456,87 @@ def test_signing_in_to_a_real_account_while_the_bot_runs_stops_new_trades(rig, m
     monkeypatch.setenv("I_ACCEPT_LIVE_TRADING_RISK", "yes")
     rig.tick()
     assert len(rig.opened()) == 2 and rig.opened()[1][3] == 1.25  # 0.5% of 50,000
+
+
+def test_another_broker_has_its_own_symbols_and_sizes(rig):
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert GOLD in [s[1] for s in rig.opened()]
+    rig.terminal.open_positions.clear()
+    rig.terminal.sent.clear()
+    rig.terminal.login, rig.terminal.server, rig.terminal.volume_min = 8, "Other-Demo", 0.1
+    rig.terminal.names = ["XAUUSD", "BTCUSD-X", "ETHUSD-X", "SOLUSD-X"]
+    rig.terminal.price = {name: (100.0, 100.1) for name in rig.terminal.names}
+    rig.terminal.moves = {"BTCUSD-X": 0.09, "ETHUSD-X": -0.08, "SOLUSD-X": 0.05}
+    rig.tick()
+    assert [s[1] for s in rig.opened()] == ["XAUUSD", "BTCUSD-X", "ETHUSD-X"]  # as far as the open risk allows
+    assert rig.bot.names["XAUUSD"].volume_min == 0.1 and rig.bot.movers == ["BTCUSD-X", "ETHUSD-X", "SOLUSD-X"]
+
+
+def test_what_was_said_about_one_account_is_said_again_about_the_next(rig):
+    rig.terminal.names.remove(GOLD)
+    for login in (7, 7, 8):
+        rig.terminal.login = login
+        rig.bot.movers_at = 0.0
+        rig.tick()
+    assert sum("offers no symbol named XAUUSD" in s for s in rig.said) == 2
+
+
+def test_the_brokers_symbols_are_looked_up_again_while_the_bot_runs(rig):
+    rig.terminal.names.remove(GOLD)  # not to be traded at the moment
+    rig.tick()
+    assert "XAUUSD" not in rig.bot.names
+    rig.terminal.names = [GOLD, "BTCUSDm", *rig.terminal.names]
+    rig.terminal.volume_min = 0.1
+    rig.bot.movers_at = 0.0  # four hours later
+    rig.tick()
+    assert rig.bot.names["XAUUSD"].name == GOLD
+    assert rig.bot.names["BTCUSD"].name == "BTCUSD" and rig.bot.names["BTCUSD"].volume_min == 0.1
+    whole = rig.terminal.symbols
+    rig.terminal.symbols = lambda: [dataclasses.replace(s, tradable=s.name != "BTCUSD") for s in whole()]
+    rig.bot.movers_at = 0.0
+    rig.tick()
+    assert rig.bot.names["BTCUSD"].name == "BTCUSD"  # it does not move to another product for a break
+
+
+@pytest.mark.parametrize("where", ["bot.tick = stuck", "cli.mt5_account = stuck"])
+def test_a_program_that_is_stuck_ends_itself_so_that_it_is_started_again(where):
+    code = f"""
+import time, types
+from bot import __main__ as cli, config, mt5
+from bot.store import Store
+from bot.telegram import Telegram
+stuck = lambda *_: time.sleep(30)
+mt5.STUCK_SECONDS = 1
+bot = mt5.Mt5Bot(config.load(config.ROOT / "none"), Store(":memory:", 0.0), None, Telegram())
+cli.setup_logging = cli.keep_running = lambda: None
+cli.single_instance = lambda _port: types.SimpleNamespace(close=lambda: None)
+cli.Telegram = types.SimpleNamespace(from_env=lambda _prefix: Telegram())
+cli.mt5_bot = lambda *_: bot
+cli.mt5_account = lambda _: "a demo account"
+{where}
+cli.cmd_mt5(None, None)
+"""
+    ended = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, cwd=config.ROOT)
+    assert ended.returncode == 1 and "Timeout" in ended.stderr  # start-mt5.bat starts it again after a 1
+
+
+def test_a_pause_lasts_until_resume_also_on_another_account(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.bot.command("/pause")
+    rig.tick()
+    rig.terminal.login = 8
+    rig.tick()
+    assert rig.opened() == [] and any("New trades stay off until you send /resume" in s for s in rig.said)
+    rig.bot.command("/resume")
+    rig.tick()
+    assert len(rig.opened()) == 1
+    rig.bot.store.set(halted=DRAWDOWN)  # but this belongs to one account
+    rig.terminal.open_positions.clear()
+    rig.terminal.login = 9
+    rig.tick()
+    assert len(rig.opened()) == 2
 
 
 def test_another_product_with_a_similar_name_is_not_taken_for_gold(rig):

@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 MIN_TRADES = 30  # fewer in the backtest say too little to judge by
 MIN_LIVE = 10  # real trades before they count
 CLEAR = 0.05  # an average result per trade, in R, that is not just luck around zero
+TOO_MUCH = 10.0  # R lost in all: enough to hold a style back, however little it was per trade
+NEVER = -9  # points that nothing the bull can say makes up for
 
 
 @dataclass(frozen=True)
@@ -25,7 +27,9 @@ class Record:
         if self.trades < MIN_TRADES:
             return "unknown"
         average = self.total / self.trades
-        return "works" if average >= CLEAR else "loses" if average <= -CLEAR else "unclear"
+        if average <= -CLEAR or self.total <= -TOO_MUCH:
+            return "loses"
+        return "works" if average >= CLEAR else "unclear"
 
     def text(self) -> str:
         return f"{self.trades} trades, {self.wins} won, {self.total:+.1f}R, worst run {self.worst:.1f}R"
@@ -84,7 +88,7 @@ def debate(lesson: Lesson | None, place: str, side: int, trend: int,
         if lesson.grade == "works":
             d.say(2, f"made money in the backtest on {place} ({a.text()})")
         elif lesson.grade == "loses":
-            d.say(-3, f"lost money in the backtest on {place} ({a.text()})")
+            d.say(NEVER, f"lost money in the backtest on {place} ({a.text()})")
         elif lesson.grade == "weak":
             d.say(-2, f"lost a little in the backtest on {place} ({a.text()})")
         elif lesson.grade == "unclear":
@@ -98,12 +102,18 @@ def debate(lesson: Lesson | None, place: str, side: int, trend: int,
             if b.verdict == "works":
                 d.say(1, f"goes against the longer trend, which has paid there ({b.total:+.1f}R)")
             elif b.verdict == "loses":
-                d.say(-3, f"goes against the longer trend, which has lost money there ({b.total:+.1f}R)")
+                d.say(NEVER, f"goes against the longer trend, which has lost money there ({b.total:+.1f}R)")
             else:
                 d.say(-1, "goes against the longer trend")
         else:
             d.say(-1, "the longer trend is not known")
     if live and live[0] >= MIN_LIVE:
         trades, wins, profit = live
-        d.say(1 if profit > 0 else -1, f"this style's own trades: {trades}, {wins} won, {profit:+,.2f}")
+        text = f"this style's own trades: {trades}, {wins} won, {profit:+,.2f}"
+        if profit <= 0:
+            d.say(-1, text)
+        elif lesson and lesson.grade not in ("weak", "loses"):
+            d.say(1, text)
+        else:  # a few good trades do not stand in for a good backtest
+            d.bull.append(text)
     return d

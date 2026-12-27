@@ -127,7 +127,7 @@ class Terminal:
 
     def symbols(self) -> list[Symbol]:
         found = self.mt5.symbols_get()
-        if found is None:
+        if not found:  # empty while MetaTrader signs in to another broker
             self._fail("Could not read the list of symbols")
         full = self.mt5.SYMBOL_TRADE_MODE_FULL
         return [
@@ -179,10 +179,28 @@ class Terminal:
         if not spread > 0:  # some brokers keep no record of it
             bid, ask = self.tick(symbol)
             spread = ask - bid
-        yearly = 1 / 36000  # percent a year, by the banks' year of 360 days
-        night = {mt5.SYMBOL_SWAP_MODE_POINTS: info.point / price, mt5.SYMBOL_SWAP_MODE_INTEREST_CURRENT: yearly,
-                 mt5.SYMBOL_SWAP_MODE_INTEREST_OPEN: yearly}.get(info.swap_mode, 0.0)
+        night = self._night(symbol, info, price)
         return Costs(spread / price, info.swap_long * night, info.swap_short * night)
+
+    def _night(self, symbol: str, info, price: float) -> float:
+        """What 1 in the broker's figures for a night's financing is, as a share of the price."""
+        mt5, mode = self.mt5, info.swap_mode
+        if mode == mt5.SYMBOL_SWAP_MODE_DISABLED:
+            return 0.0
+        if mode in (mt5.SYMBOL_SWAP_MODE_POINTS, mt5.SYMBOL_SWAP_MODE_REOPEN_CURRENT, mt5.SYMBOL_SWAP_MODE_REOPEN_BID):
+            return info.point / price
+        if mode in (mt5.SYMBOL_SWAP_MODE_INTEREST_CURRENT, mt5.SYMBOL_SWAP_MODE_INTEREST_OPEN):
+            return 1 / 36000  # percent a year, by the banks' year of 360 days
+        # The rest is money for each lot: in the account's currency, or in one of the symbol's.
+        if mode == mt5.SYMBOL_SWAP_MODE_CURRENCY_DEPOSIT:
+            hundredth = mt5.order_calc_profit(mt5.ORDER_TYPE_BUY, symbol, 1.0, price, price * 1.01)
+            if not hundredth:
+                self._fail(f"Could not read the costs of {symbol}")
+            return 0.01 / hundredth
+        currency = {mt5.SYMBOL_SWAP_MODE_CURRENCY_SYMBOL: info.currency_base,
+                    mt5.SYMBOL_SWAP_MODE_CURRENCY_MARGIN: info.currency_margin}.get(mode)
+        units = info.trade_contract_size
+        return 1 / (units if currency == info.currency_base != info.currency_profit else units * price)
 
     def tick(self, symbol: str) -> tuple[float, float]:
         tick = self.mt5.symbol_info_tick(symbol)

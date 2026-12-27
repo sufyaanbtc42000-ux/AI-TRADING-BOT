@@ -62,10 +62,8 @@ def test_the_judge_weighs_the_evidence():
         return debate(found, "gold", 1, trend, live).ruling
 
     assert ruling(lesson(GOOD)) == ruling(lesson(GOOD), -1) == ruling(lesson(GOOD), 0) == "take"
-    assert ruling(lesson(BAD)) == ruling(lesson(BAD), 0) == ruling(lesson(BAD), 1, (5, 5, 90.0)) == "leave"
-    assert ruling(lesson(BAD), 1, (12, 8, 90.0)) == "ask"  # it does well for real
-    assert ruling(lesson(GOOD, against=BAD), -1) == "ask"
-    assert ruling(lesson(FLAT, against=BAD), -1) == "leave"
+    assert ruling(lesson(BAD)) == ruling(lesson(BAD), 0) == "leave"
+    assert ruling(lesson(GOOD, against=BAD), -1) == ruling(lesson(FLAT, against=BAD), -1) == "leave"
     assert ruling(lesson(FLAT)) == ruling(lesson(FEW)) == "take" and ruling(lesson(FEW), -1) == "ask"
     assert Lesson(Record(200, 60, 40.0, -1.0, -10.0), FEW, FEW).grade == "unclear"  # it stopped working
 
@@ -78,18 +76,42 @@ def test_a_result_close_to_zero_counts_as_luck_either_way():
     weak = lesson(Record(200, 60, -2.0, 1.0, -20.0))
     assert [debate(weak, "gold", 1, trend, None).ruling for trend in (1, 0, -1)] == ["ask", "leave", "leave"]
     assert grade(-29.0, 29) == grade(29.0, 29) == "unknown"
+    assert grade(-9.9, 650) == "weak" and grade(-10.0, 650) == "loses"  # little per trade, but too much in all
     # The same goes for its trades against the longer trend.
     points = [debate(lesson(GOOD, Record(200, 60, r, 0.0, -10.0)), "gold", 1, -1, None).points for r in (-10.0, -9.9, 9.9, 10.0)]
-    assert points == [2 - 3, 2 - 1, 2 - 1, 2 + 1]
+    assert points == [2 - 9, 2 - 1, 2 - 1, 2 + 1]
 
 
 def test_what_is_not_known_never_speaks_for_a_trade():
     untested = debate(None, MOVERS, 1, 0, None)
     assert untested.ruling == "ask" and "not tested on the biggest movers" in untested.text()
     assert debate(None, GOLD, 1, 0, (12, 2, -90.0)).ruling == "leave"
-    assert debate(None, GOLD, 1, 0, (12, 9, 90.0)).ruling == "take"
     blind = debate(lesson(FLAT), GOLD, 1, 0, None)
     assert blind.ruling == "ask" and "the longer trend is not known" in blind.text()
+
+
+def test_a_few_good_trades_do_not_outweigh_the_backtest():
+    def ruling(found, live, trend=1):
+        return debate(found, "gold", 1, trend, live).ruling
+
+    good, bad, few = (12, 9, 90.0), (12, 2, -90.0), (9, 9, 90.0)
+    weak = lesson(Record(200, 60, -2.0, 1.0, -20.0))
+    assert ruling(None, good) == ruling(weak, good) == "ask" and ruling(lesson(BAD), good) == "leave"
+    assert ruling(lesson(GOOD, against=BAD), good, -1) == "leave"
+    assert "Bull: this style's own trades: 12, 9 won, +90.00" in debate(None, "gold", 1, 0, good).text()
+    # They tip the balance where the backtest leaves it open.
+    assert [ruling(lesson(FLAT), live, -1) for live in (None, few, good, bad)] == ["ask", "ask", "take", "leave"]
+
+
+def test_an_untested_style_asks_although_its_own_trades_did_well(rig, tmp_path):
+    rig.bot.study = book(tmp_path, "import time; time.sleep(30)")
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.terminal.past = [Closed(n, GOLD, 1, mt5_module.MAGIC + 1, 5.0, 100 + n) for n in range(12)]
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    rig.bot.study.process.kill()
+    rig.bot.study.process.wait()
+    assert rig.opened() == [] and "NITRO asks" in rig.said[-1]
 
 
 def test_a_style_that_lost_money_in_the_backtest_is_left_alone(rig, tmp_path):
@@ -129,7 +151,7 @@ def test_all_coins_share_one_lesson(rig, tmp_path):
 
 
 def test_a_close_argument_is_put_to_the_owner_with_buttons(rig, tmp_path):
-    teach(rig, tmp_path, nitro=lesson(GOOD, against=BAD))
+    teach(rig, tmp_path, nitro=lesson(FLAT))
     rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
     whole = rig.terminal.bars
     rig.terminal.bars = lambda s, tf, n: (
@@ -137,7 +159,8 @@ def test_a_close_argument_is_put_to_the_owner_with_buttons(rig, tmp_path):
     )
     rig.tick()
     asked = rig.said[-1]
-    assert rig.opened() == [] and "the bear has the better argument" in asked and "has lost money there" in asked
+    assert rig.opened() == [] and "It asks because the bear has the better argument." in asked
+    assert "Bear: showed no clear profit" in asked and "goes against the longer trend" in asked
     assert asked.buttons == [[("Take it", "yes 1"), ("Leave it", "no 1")]]
     rig.updates.append({"update_id": 1, "callback_query": {"id": "9", "data": "yes 1", "message": {"chat": {"id": 42}}}})
     rig.tick(new_candle=False)
@@ -246,6 +269,17 @@ def test_a_trade_is_followed_from_its_start_or_not_at_all(rig, tmp_path):
     rig.bot.store.set(notes="{}")  # as for a trade from before the update
     market.finish(110.0, 109.0)
     assert market.position.sl == 98.1
+
+
+def test_what_the_price_did_before_a_late_yes_does_not_move_the_stop(rig, tmp_path):
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
+    market = Market(rig)
+    late = dataclasses.replace(market.position, time=market.now + 300)
+    rig.terminal.open_positions[0] = late
+    market.finish(105.0, 100.5)  # the high may have come before the trade was opened
+    assert market.position.sl == 98.1
+    market.finish(102.2, 102.0)
+    assert market.position.sl == pytest.approx(100.2)
 
 
 def test_a_stop_that_has_moved_is_called_a_trailing_stop(rig, tmp_path):
@@ -636,6 +670,20 @@ def test_a_failed_part_keeps_its_earlier_lesson(rig, tmp_path, monkeypatch):
     assert study.due("Other")
 
 
+def test_lessons_are_saved_although_a_virus_scanner_holds_the_file(tmp_path, monkeypatch):
+    study, replace, tries = book(tmp_path), mt5test.os.replace, []
+
+    def busy(old, new):
+        tries.append(1)
+        if len(tries) < 3:
+            raise PermissionError(5, "Access is denied")
+        replace(old, new)
+
+    monkeypatch.setattr(mt5test.os, "replace", busy)
+    study.save(raw((f"nitro:{GOLD}", lesson(GOOD))))
+    assert study.load() and len(tries) == 3
+
+
 def test_a_broken_file_of_lessons_does_not_stop_the_bot(rig, tmp_path, caplog):
     study = book(tmp_path)
     study.save(raw((f"nitro:{GOLD}", lesson(BAD))))
@@ -673,6 +721,17 @@ def test_a_broker_without_lessons_is_tested_at_once_and_trades_only_with_a_yes(r
     rig.tick()
     assert study.process is not None and len(rig.opened()) == 1 and "Bear: not tested" in rig.said[-1]
     study.process.wait()
+    # A result for the broker that was left says nothing about this one.
+    rig.bot.command("/backtest")
+    study.process.wait()
+    study.save(raw((f"nitro:{GOLD}", lesson(BAD))))
+    study.stamp = 1.0
+    rig.tick()
+    assert sum(s.startswith("The backtest is done.") for s in rig.said) == 1
+    study.save(raw((f"nitro:{GOLD}", lesson(BAD)), server="Other-Live"))
+    study.stamp = 1.0
+    rig.tick()
+    assert sum(s.startswith("The backtest is done.") for s in rig.said) == 2
 
 
 def test_a_backtest_that_fails_is_tried_again_without_a_flood_of_messages(rig, tmp_path, monkeypatch):
@@ -687,8 +746,15 @@ def test_a_backtest_that_fails_is_tried_again_without_a_flood_of_messages(rig, t
         now[0] += 3700
     assert sum("backtest did not finish" in s for s in rig.said) == 1
     assert sum("not been tested on the prices" in s for s in rig.said) == 1
+    # The owner is told how it ended also when a test was running already.
+    study.start("Broker-Demo")
+    assert "already running" in rig.bot.command("/backtest")
+    study.process.wait()
+    rig.tick()
+    assert sum("backtest did not finish" in s for s in rig.said) == 2
     study.command = [str(tmp_path / "no-such-program")]
     rig.telegram.forget("study")
+    now[0] += 3700
     rig.tick()
     assert "could not be started" in rig.said[-1] and rig.bot.command("/backtest") == "It could not be started."
 
@@ -739,7 +805,9 @@ def metatrader(monkeypatch):
     fake = types.SimpleNamespace(
         DEAL_ENTRY_IN=0, DEAL_TYPE_BUY=0, DEAL_REASON_SL=4, DEAL_REASON_TP=5, DEAL_REASON_SO=6, TRADE_ACTION_SLTP=6,
         TRADE_ACTION_DEAL=1, ORDER_TIME_GTC=0, ORDER_TYPE_BUY=0, ORDER_TYPE_SELL=1, COPY_TICKS_INFO=1,
-        SYMBOL_SWAP_MODE_POINTS=1, SYMBOL_SWAP_MODE_INTEREST_CURRENT=5, SYMBOL_SWAP_MODE_INTEREST_OPEN=6,
+        SYMBOL_SWAP_MODE_DISABLED=0, SYMBOL_SWAP_MODE_POINTS=1, SYMBOL_SWAP_MODE_CURRENCY_SYMBOL=2,
+        SYMBOL_SWAP_MODE_CURRENCY_MARGIN=3, SYMBOL_SWAP_MODE_CURRENCY_DEPOSIT=4, SYMBOL_SWAP_MODE_INTEREST_CURRENT=5,
+        SYMBOL_SWAP_MODE_INTEREST_OPEN=6, SYMBOL_SWAP_MODE_REOPEN_CURRENT=7, SYMBOL_SWAP_MODE_REOPEN_BID=8,
         last_error=lambda: (-1, "failed"),
     )
     monkeypatch.setitem(sys.modules, "MetaTrader5", fake)
@@ -798,6 +866,27 @@ def test_the_spread_comes_from_ticks_and_not_from_the_candles(metatrader, monkey
     hours.clear()
     with pytest.raises(Mt5Error, match="costs of"):
         Terminal().costs(GOLD)
+
+
+def test_an_empty_list_of_symbols_is_a_fault_and_not_a_broker_without_any(metatrader):
+    metatrader.symbols_get = lambda: ()
+    with pytest.raises(Mt5Error, match="list of symbols"):
+        Terminal().symbols()
+
+
+@pytest.mark.parametrize("mode, figure", [
+    (1, -10.0), (7, -10.0), (8, -10.0),  # points of 0.1, at a price of 2000
+    (5, -18.0), (6, -18.0),  # percent a year
+    (2, -0.05), (3, -100.0), (4, -80.0),  # money for a lot of 100 ounces: in gold, in dollars, in pounds
+])
+def test_financing_is_understood_however_the_broker_gives_it(metatrader, mode, figure):
+    metatrader.copy_rates_from_pos = lambda s, tf, start, count: [(i * 3600, 1, 1, 1, 2000.0, 9, 3, 0) for i in range(24)]
+    metatrader.copy_ticks_from = lambda s, since, count, flags: [(since, 2000.0, 2000.4)]
+    metatrader.symbol_info = lambda s: types.SimpleNamespace(
+        point=0.1, swap_mode=mode, swap_long=figure, swap_short=0.0, trade_contract_size=100.0,
+        currency_base="XAU", currency_profit="USD", currency_margin="USD")
+    metatrader.order_calc_profit = lambda kind, symbol, volume, a, b: (b - a) * volume * 100 * 0.8
+    assert Terminal().costs(GOLD) == Costs(pytest.approx(0.0002), pytest.approx(-0.0005), 0.0)
 
 
 def test_moderate_has_no_time_limit():
