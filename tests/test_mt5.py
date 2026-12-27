@@ -27,6 +27,7 @@ class FakeTerminal:
         self.price = {name: (100.0, 100.1) for name in self.names}
         self.open_positions, self.sent, self.answers, self.outcomes = [], [], [], {}
         self.down, self.login, self.connected = False, 7, True
+        self.past = []
         self.per_lot = 100.0  # one lot loses this per 1.0 of price
         self.volume_min = 0.01
 
@@ -77,6 +78,18 @@ class FakeTerminal:
 
     def outcome(self, ticket):
         return self.outcomes.get(ticket)
+
+    def history(self, days):
+        return self.past
+
+    def move_stop(self, pos, sl):
+        self.sent.append(("stop", pos.ticket, sl))
+        at = self.open_positions.index(pos)
+        self.open_positions[at] = dataclasses.replace(pos, sl=sl)
+        return Answer(10009, "done")
+
+    def spread(self, symbol, timeframe):
+        return 0.0005
 
 
 class Rig:
@@ -372,7 +385,9 @@ def test_a_trade_that_hit_its_stop_is_reported_once(rig):
     rig.terminal.outcomes[pos.ticket] = (-50.0, "stop-loss")
     rig.tick()
     rig.tick()
-    assert [s for s in rig.said if s.startswith("CLOSED")] == [f"CLOSED sniper {GOLD} long: -50.00 USD (stop-loss)"]
+    assert [s for s in rig.said if s.startswith("CLOSED")] == [
+        f"CLOSED sniper {GOLD} long: -50.00 USD (stop-loss)\nToday so far: -50.00 USD from 1 closed trades"
+    ]
 
 
 def test_an_outage_is_reported_after_five_minutes_and_when_it_ends(rig, monkeypatch):
@@ -515,11 +530,20 @@ def test_ordinary_chat_is_not_a_command(rig):
     assert rig.bot.store.get("halted") == "" and not any("Commands:" in s for s in rig.said)
 
 
-def test_a_lost_connection_is_not_blamed_on_the_algo_trading_button(rig):
+def test_a_lost_connection_is_not_blamed_on_the_algo_trading_button(rig, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(mt5_module.time, "monotonic", lambda: clock[0])
     rig.terminal.connected = False
     rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
     rig.tick()
-    assert any("lost its connection to the broker" in s for s in rig.said) and rig.opened() == []
+    assert rig.opened() == [] and not any("connection" in s for s in rig.said)  # a short drop is not worth a message
+    for _ in range(3):
+        clock[0] += 200
+        rig.tick()
+    assert sum("no connection to the broker for 5 minutes" in s for s in rig.said) == 1 and rig.opened() == []
+    rig.terminal.connected = True
+    rig.tick()
+    assert sum("connected to the broker again, after 10 minutes" in s for s in rig.said) == 1
     assert not any("Algo Trading" in s for s in rig.said)
 
 

@@ -59,6 +59,8 @@ class Mt5Config:
     risk_ema: float
     max_open_risk: float
     max_spread: float
+    cooldown_losses: int
+    cooldown_hours: int
 
 
 @dataclass(frozen=True)
@@ -184,6 +186,8 @@ def validate(cfg: Config) -> None:
         need(0 < risk <= 0.05, "mt5: each risk must be between 0 and 0.05")
     need(0 < m.max_open_risk <= 0.5, "mt5: max_open_risk must be between 0 and 0.5")
     need(0 < m.max_spread < 1, "mt5: max_spread must be between 0 and 1")
+    need(0 <= m.cooldown_losses <= 100, "mt5: cooldown_losses must be between 0 (off) and 100")
+    need(1 <= m.cooldown_hours <= 720, "mt5: cooldown_hours must be between 1 and 720")
 
     if cfg.live:
         need(

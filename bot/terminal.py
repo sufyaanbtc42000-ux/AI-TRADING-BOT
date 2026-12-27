@@ -1,9 +1,11 @@
 """The link to the MetaTrader 5 program on this PC. Everything the bot asks of it goes
 through this file, so that the rest can be tested without MetaTrader."""
 
+import statistics
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
-TIMEFRAMES = {"15m": 15, "1h": 16385, "4h": 16388}  # MetaTrader's own numbers for them
+TIMEFRAMES = {"15m": 15, "1h": 16385, "4h": 16388, "1d": 16408}  # MetaTrader's own numbers for them
 DONE = (10008, 10009, 10010)  # placed, done, done in part
 UNCLEAR = (10012, 10031)  # timed out, no connection: the order may or may not have gone through
 MARKET_CLOSED = 10018
@@ -26,6 +28,7 @@ class Account:
     hedging: bool  # several positions per symbol can be open side by side
     trade_allowed: bool  # the "Algo Trading" button is on and the broker allows it
     connected: bool = True  # MetaTrader has its line to the broker
+    balance: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -52,12 +55,23 @@ class Position:
     tp: float
     magic: int
     time: int  # when it was opened, in the broker's clock, as the candles are
+    profit: float = 0.0  # so far
 
 
 @dataclass(frozen=True)
 class Answer:
     code: int
     comment: str
+
+
+@dataclass(frozen=True)
+class Closed:
+    ticket: int
+    symbol: str
+    side: int
+    magic: int
+    profit: float
+    time: int  # when it closed, on the broker's clock
 
 
 class Terminal:
@@ -95,7 +109,7 @@ class Terminal:
             real=a.trade_mode == self.mt5.ACCOUNT_TRADE_MODE_REAL,
             hedging=a.margin_mode == self.mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
             trade_allowed=bool(t.trade_allowed and a.trade_allowed and a.trade_expert),
-            connected=bool(t.connected),
+            connected=bool(t.connected), balance=a.balance,
         )
 
     def symbols(self) -> list[Symbol]:
@@ -121,6 +135,18 @@ class Terminal:
             self._fail(f"No {timeframe} candles for {symbol}")
         return [[int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])] for r in rates]
 
+    def spread(self, symbol: str, timeframe: str) -> float:
+        """The usual spread as a share of the price, from the candles' own records of it."""
+        rates = self.mt5.copy_rates_from_pos(symbol, TIMEFRAMES[timeframe], 1, 2000)
+        info = self.mt5.symbol_info(symbol)
+        if rates is None or not len(rates) or info is None:
+            self._fail(f"No spread for {symbol}")
+        usual = statistics.median(int(r[6]) for r in rates) * info.point / float(rates[-1][4])
+        if usual > 0:
+            return usual
+        bid, ask = self.tick(symbol)  # some brokers keep no record of it
+        return (ask - bid) / bid
+
     def tick(self, symbol: str) -> tuple[float, float]:
         tick = self.mt5.symbol_info_tick(symbol)
         if tick is None or not tick.bid > 0 or not tick.ask > 0:
@@ -134,7 +160,7 @@ class Terminal:
         buy = self.mt5.POSITION_TYPE_BUY
         return [
             Position(p.ticket, p.symbol, 1 if p.type == buy else -1, p.volume, p.price_open,
-                     p.sl, p.tp, p.magic, int(p.time))
+                     p.sl, p.tp, p.magic, int(p.time), p.profit + p.swap)
             for p in found
         ]
 
@@ -169,6 +195,36 @@ class Terminal:
             "symbol": pos.symbol, "volume": pos.volume, "type": self._kind(-pos.side),
             "position": pos.ticket, "price": price, "magic": pos.magic, "type_filling": filling,
         })
+
+    def move_stop(self, pos: Position, sl: float) -> Answer | None:
+        """Give an open position another stop-loss. Its target stays."""
+        result = self.mt5.order_send({
+            "action": self.mt5.TRADE_ACTION_SLTP, "symbol": pos.symbol, "position": pos.ticket,
+            "sl": sl, "tp": pos.tp, "magic": pos.magic,
+        })
+        return None if result is None else Answer(result.retcode, result.comment)
+
+    def history(self, days: int) -> list[Closed]:
+        """Positions that were opened and closed in the last `days` days, oldest first."""
+        now = datetime.now(timezone.utc)  # the broker's clock may run hours ahead of it
+        deals = self.mt5.history_deals_get(now - timedelta(days=days), now + timedelta(days=2))
+        if deals is None:
+            self._fail("Could not read the trade history")
+        by_position: dict[int, list] = {}
+        for d in deals:
+            if d.position_id:
+                by_position.setdefault(d.position_id, []).append(d)
+        found = []
+        for ticket, own in by_position.items():
+            ins = [d for d in own if d.entry == self.mt5.DEAL_ENTRY_IN]
+            outs = [d for d in own if d.entry != self.mt5.DEAL_ENTRY_IN]
+            if not ins or sum(d.volume for d in outs) < sum(d.volume for d in ins) - 1e-9:
+                continue  # still open, or opened before the time asked about
+            found.append(Closed(
+                ticket, ins[0].symbol, 1 if ins[0].type == self.mt5.DEAL_TYPE_BUY else -1, ins[0].magic,
+                sum(d.profit + d.swap + d.commission + d.fee for d in own), int(max(d.time for d in outs)),
+            ))
+        return sorted(found, key=lambda c: c.time)
 
     def outcome(self, ticket: int) -> tuple[float, str] | None:
         """Profit of a closed position and how it ended, or None if not on record yet."""
