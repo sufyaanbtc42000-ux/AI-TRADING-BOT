@@ -32,6 +32,7 @@ NEARLY = 1.5  # a limit broken by less than this factor is put to the owner as a
 ASK_SECONDS = 600
 SCAN_SECONDS = 600  # how often the window shows what each style is doing
 DRAWDOWN = "maximum drawdown reached"
+PAUSED = "paused by you"
 OFFLINE_SECONDS = 300  # a broker connection that drops for less than this is not worth a message
 MOMENT = 1.0  # seconds before asking MetaTrader the same thing again
 STUCK_SECONDS = 1800
@@ -110,7 +111,7 @@ class Mt5Bot:
                 log.warning("Could not set the Telegram menu (%s)", type(e).__name__)
         while True:
             started = time.monotonic()
-            watch_over(STUCK_SECONDS)
+            watch_over(STUCK_SECONDS + self.m.poll_seconds)
             try:
                 self.tick()
                 self.telegram.forget("error")
@@ -235,9 +236,8 @@ class Mt5Bot:
         start. Limits and records belong to one account, and real money needs a yes."""
         name = f"{account.login}@{account.server}"
         if self.store.get("account") != name:
-            halted = self.store.get("halted")
-            if halted == DRAWDOWN:  # that was the other account's. A pause is the owner's and stays
-                halted = ""
+            # The drawdown was the other account's. A pause is the owner's and stays.
+            halted = PAUSED if self.store.get("paused") or self.store.get("halted") == PAUSED else ""
             self.questions.clear()
             self.telegram.sent_at.clear()  # what was said about the other account may be news here
             if self.store.get("account"):
@@ -424,13 +424,12 @@ class Mt5Bot:
         if verb in ("yes", "no"):
             return self.answer(names[0] if names else "", verb == "yes")
         if verb == "pause":
-            if not self.store.get("halted"):
-                self.store.set(halted="paused by you")
+            self.store.set(paused="1", halted=self.store.get("halted") or PAUSED)
             return "No new trades. Open trades keep their stop-loss. To continue: /resume"
         if verb == "resume":
             if self.store.get("halted") == DRAWDOWN and self.account:
                 self.store.set(peak=repr(self.account.equity))
-            self.store.set(halted="")
+            self.store.set(halted="", paused="")
             late = self.store.get("loss_day") == self._today()
             return "Resumed, but no new trades today: daily loss limit." if late else "New trades are on."
         if verb in ("on", "off") and names:
@@ -676,7 +675,8 @@ class Mt5Bot:
         """Sent once a day. If it does not come, the bot or the PC is not running."""
         closes = json.loads(self.store.get("closes") or "{}")
         n = closes.get("n", 0)
-        done = f"{n} trades closed, {closes['wins']} won, {self._money(closes['sum'])}" if n else "no trades closed"
+        done = (f"{n} trade{'' if n == 1 else 's'} closed, {closes['wins']} won, {self._money(closes['sum'])}"
+                if n else "no trades closed")
         self.telegram.send(
             f"Daily report for {self.store.get('day')}: {done}.\nEquity {account.equity:,.2f} {account.currency} "
             f"({self._money(account.equity - self.store.number('day_start'))} since that day began)."
@@ -730,7 +730,8 @@ class Mt5Bot:
             told.add(ticket)
             self.telegram.send(
                 f"CLOSED {what}: {profit:+,.2f} {currency} ({why})\n"
-                f"Today so far: {closes['sum']:+,.2f} {currency} from {closes['n']} closed trades"
+                f"Today so far: {closes['sum']:+,.2f} {currency} from {closes['n']} closed trade"
+                + ("" if closes["n"] == 1 else "s")
             )
             self._rest(what, profit)
         if now != known:
@@ -773,8 +774,8 @@ class Mt5Bot:
                 len(since) <= 1 and stop > 0 and lesson and lesson.trail_helps))
         if note["trail"] and self.off("trail"):
             note = self._note(pos.ticket, trail=False)
-        # What the price did in a candle before a late yes was carried out does not count.
-        followed = [bar for bar in since if bar[0] + 60 >= pos.time]
+        # A yes comes some way into a candle, and what the price did there before it does not count.
+        followed = since[1:] if note.get("late") else since
         if info is None or not note["trail"] or not followed:
             return
         best = max(b[2] for b in followed) if pos.side > 0 else min(b[3] for b in followed)
@@ -998,6 +999,8 @@ class Mt5Bot:
             if answer is None or answer.code != BAD_FILLING:
                 break
         if answer is not None and answer.code in DONE:
+            if confirmed:
+                self._note(answer.ticket, late=True)
             target = f", target {tp:g}" if tp else ""
             self.telegram.send(
                 f"{who} took a trade{' with your yes' if confirmed else ''}: {way} {volume:g} {symbol} at about {price:g}\n"

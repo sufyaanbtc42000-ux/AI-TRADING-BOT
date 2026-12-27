@@ -212,8 +212,8 @@ restart it.
 
 Before a trade, a **bull** and a **bear** argue from that evidence and a **judge** rules:
 
-- A style that clearly lost money in a place (0.05R per trade or 10R in all) is left alone
-  there. If it lost less than that, the bot asks you.
+- A style that clearly lost money in a place (10R in all, or 0.05R per trade in 30 trades or
+  more) is left alone there. If it lost less than that, the bot asks you.
 - A style whose trades against the longer trend clearly lost money does not trade against it.
 - After ten real trades, the style's own results on your account count as well. Bad ones speak
   against it anywhere, good ones only where the backtest is not against it.
@@ -261,10 +261,10 @@ it does not, the bot or the PC is not running.
 
 ## Updating
 
-Stop the bot with Ctrl+C, run `update.bat`, then run `start.bat` again. It gets
-the latest code from the `main` branch on GitHub. Your `.env`, `config.toml`,
-`data/` and `logs/` are not touched. New settings appear in `config.default.toml`:
-copy any you want to change into your `config.toml`.
+Stop the bot with Ctrl+C, run `update.bat`, then run `start.bat` again, or `start-mt5.bat`
+for the MetaTrader 5 bot. It gets the latest code from the `main` branch on GitHub. Your
+`.env`, `config.toml`, `data/` and `logs/` are not touched. New settings appear in
+`config.default.toml`: copy any you want to change into your `config.toml`.
 
 To check the code yourself, run `.venv\Scripts\python -m pytest`. The tests use
 a simulated exchange and never touch your keys or the internet.

@@ -66,6 +66,7 @@ class Answer:
     code: int
     comment: str
     volume: float = 0.0  # lots that were traded
+    ticket: int = 0  # the order's number, which is also that of the position it opens
 
 
 @dataclass(frozen=True)
@@ -234,7 +235,7 @@ class Terminal:
         request = {**request, "action": self.mt5.TRADE_ACTION_DEAL, "deviation": 30,
                    "type_time": self.mt5.ORDER_TIME_GTC}
         result = self.mt5.order_send(request)
-        return None if result is None else Answer(result.retcode, result.comment, result.volume)
+        return None if result is None else Answer(result.retcode, result.comment, result.volume, result.order)
 
     def open(self, symbol: str, side: int, volume: float, price: float, sl: float, tp: float,
              magic: int, comment: str, filling: int) -> Answer | None:

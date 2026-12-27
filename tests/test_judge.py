@@ -75,7 +75,7 @@ def test_a_result_close_to_zero_counts_as_luck_either_way():
     assert [grade(r) for r in (-10.0, -9.9, 0.0, 9.9, 10.0)] == ["loses", "weak", "weak", "unclear", "works"]
     weak = lesson(Record(200, 60, -2.0, 1.0, -20.0))
     assert [debate(weak, "gold", 1, trend, None).ruling for trend in (1, 0, -1)] == ["ask", "leave", "leave"]
-    assert grade(-29.0, 29) == grade(29.0, 29) == "unknown"
+    assert grade(-9.9, 29) == grade(29.0, 29) == "unknown" and grade(-10.0, 12) == "loses"
     assert grade(-9.9, 650) == "weak" and grade(-10.0, 650) == "loses"  # little per trade, but too much in all
     # The same goes for its trades against the longer trend.
     points = [debate(lesson(GOOD, Record(200, 60, r, 0.0, -10.0)), "gold", 1, -1, None).points for r in (-10.0, -9.9, 9.9, 10.0)]
@@ -213,14 +213,16 @@ def test_the_trailing_stop_only_ever_comes_nearer():
 class Market:
     """Gold on a clock: candles that have finished, and a position opened during the next one."""
 
-    def __init__(self, rig, sl=98.1):
+    def __init__(self, rig, doubt="", late=5):
         self.rig, self.now = rig, 1_000 * QUARTER
-        rig.plans = {"nitro": Setup(1, 2.0, 0)}
+        rig.plans = {"nitro": Setup(1, 2.0, 0, doubt)}
         rig.bars = rig.terminal.bars = lambda s, tf, n: self.candles
         self.candles = [[self.now - QUARTER, 100, 101, 99, 100.0]]
         rig.tick()
+        if doubt:
+            rig.bot.command("/yes")
         rig.plans = {}
-        rig.terminal.open_positions[0] = dataclasses.replace(rig.terminal.open_positions[0], time=self.now + 5)
+        rig.terminal.open_positions[0] = dataclasses.replace(rig.terminal.open_positions[0], time=self.now + late)
 
     def finish(self, high, price):
         """One more candle finishes, with this high, and the price is there now."""
@@ -273,13 +275,17 @@ def test_a_trade_is_followed_from_its_start_or_not_at_all(rig, tmp_path):
 
 def test_what_the_price_did_before_a_late_yes_does_not_move_the_stop(rig, tmp_path):
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
-    market = Market(rig)
-    late = dataclasses.replace(market.position, time=market.now + 300)
-    rig.terminal.open_positions[0] = late
-    market.finish(105.0, 100.5)  # the high may have come before the trade was opened
+    market = Market(rig, doubt="a shallow pullback", late=300)
+    market.finish(105.0, 104.0)  # the high may have come before the trade was opened
     assert market.position.sl == 98.1
-    market.finish(102.2, 102.0)
-    assert market.position.sl == pytest.approx(100.2)
+    market.finish(104.2, 104.0)
+    assert market.position.sl == pytest.approx(102.2)
+    rig.terminal.open_positions.clear()
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.bot.store.set(**{"seen:nitro:" + GOLD: ""})
+    market = Market(rig, late=600)  # trading paused for a while when the candle began
+    market.finish(105.0, 104.0)
+    assert market.position.sl == 103.0
 
 
 def test_a_stop_that_has_moved_is_called_a_trailing_stop(rig, tmp_path):
@@ -429,7 +435,7 @@ def test_the_daily_report_comes_once_a_day(rig, monkeypatch):
     rig.tick()
     rig.tick()
     reports = [s for s in rig.said if s.startswith("Daily report")]
-    assert reports == ["Daily report for 2026-12-28: 1 trades closed, 0 won, -20.00 USD.\n"
+    assert reports == ["Daily report for 2026-12-28: 1 trade closed, 0 won, -20.00 USD.\n"
                        "Equity 9,980.00 USD (-20.00 USD since that day began)."]
 
 
@@ -821,7 +827,7 @@ def test_the_terminal_reads_history_and_moves_stops(metatrader):
         *([] if position else [deal(2, 0, kind=1), deal(3, 1, 9.0), deal(0, 0, 1000.0)]),  # still open, cut off, a deposit
     ]
     metatrader.order_send = lambda request: asked.append(request) or types.SimpleNamespace(
-        retcode=10010, comment="in part", volume=0.6)
+        retcode=10010, comment="in part", volume=0.6, order=8)
     metatrader.terminal_info = lambda: types.SimpleNamespace(maxbars=5000)
     terminal = Terminal()
     assert terminal.history(10) == [Closed(1, GOLD, 1, 5, -18.0, 30)]
@@ -830,7 +836,7 @@ def test_the_terminal_reads_history_and_moves_stops(metatrader):
     pos = types.SimpleNamespace(symbol=GOLD, ticket=7, tp=110.0, magic=5, volume=1.0, side=1)
     assert terminal.move_stop(pos, 101.0).code == 10010
     assert asked == [{"action": 6, "symbol": GOLD, "position": 7, "sl": 101.0, "tp": 110.0, "magic": 5}]
-    assert terminal.shut(pos, 100.0, 1) == Answer(10010, "in part", 0.6)
+    assert terminal.shut(pos, 100.0, 1) == Answer(10010, "in part", 0.6, 8)
 
 
 def test_the_spread_comes_from_ticks_and_not_from_the_candles(metatrader, monkeypatch):

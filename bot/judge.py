@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 MIN_TRADES = 30  # fewer in the backtest say too little to judge by
 MIN_LIVE = 10  # real trades before they count
 CLEAR = 0.05  # an average result per trade, in R, that is not just luck around zero
-TOO_MUCH = 10.0  # R lost in all: enough to hold a style back, however little it was per trade
+TOO_MUCH = 10.0  # R lost in all: enough to hold a style back, however few or many trades it took
 NEVER = -9  # points that nothing the bull can say makes up for
 
 
@@ -24,12 +24,12 @@ class Record:
 
     @property
     def verdict(self) -> str:
+        if self.total <= -TOO_MUCH:
+            return "loses"
         if self.trades < MIN_TRADES:
             return "unknown"
         average = self.total / self.trades
-        if average <= -CLEAR or self.total <= -TOO_MUCH:
-            return "loses"
-        return "works" if average >= CLEAR else "unclear"
+        return "works" if average >= CLEAR else "loses" if average <= -CLEAR else "unclear"
 
     def text(self) -> str:
         return f"{self.trades} trades, {self.wins} won, {self.total:+.1f}R, worst run {self.worst:.1f}R"

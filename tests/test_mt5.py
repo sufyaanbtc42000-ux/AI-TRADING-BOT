@@ -68,6 +68,7 @@ class FakeTerminal:
         if answer and answer.code == 10009:
             ticket = 100 + len(self.sent)
             self.open_positions.append(Position(ticket, symbol, side, volume, price, sl, tp, magic, 10**9))
+            answer = dataclasses.replace(answer, ticket=ticket)
         return answer
 
     def shut(self, pos, price, filling):
@@ -326,6 +327,7 @@ def test_daily_loss_limit_and_drawdown_halt(rig):
     rig.tick()
     assert rig.bot.store.get("halted") == DRAWDOWN and rig.opened() == []
     assert sum("HALTED" in s for s in rig.said) == 1
+    rig.bot.command("/pause")
     assert rig.bot.command("resume") == "New trades are on."
     rig.tick()
     assert rig.opened() and rig.bot.store.get("halted") == ""
@@ -396,7 +398,7 @@ def test_a_trade_that_hit_its_stop_is_reported_once(rig):
     rig.tick()
     rig.tick()
     assert [s for s in rig.said if s.startswith("CLOSED")] == [
-        f"CLOSED sniper {GOLD} long: -50.00 USD (stop-loss)\nToday so far: -50.00 USD from 1 closed trades"
+        f"CLOSED sniper {GOLD} long: -50.00 USD (stop-loss)\nToday so far: -50.00 USD from 1 closed trade"
     ]
 
 
@@ -502,13 +504,14 @@ def test_the_brokers_symbols_are_looked_up_again_while_the_bot_runs(rig):
 @pytest.mark.parametrize("where", ["bot.tick = stuck", "cli.mt5_account = stuck"])
 def test_a_program_that_is_stuck_ends_itself_so_that_it_is_started_again(where):
     code = f"""
-import time, types
+import dataclasses, time, types
 from bot import __main__ as cli, config, mt5
 from bot.store import Store
 from bot.telegram import Telegram
 stuck = lambda *_: time.sleep(30)
 mt5.STUCK_SECONDS = 1
 bot = mt5.Mt5Bot(config.load(config.ROOT / "none"), Store(":memory:", 0.0), None, Telegram())
+bot.m = dataclasses.replace(bot.m, poll_seconds=0)
 cli.setup_logging = cli.keep_running = lambda: None
 cli.single_instance = lambda _port: types.SimpleNamespace(close=lambda: None)
 cli.Telegram = types.SimpleNamespace(from_env=lambda _prefix: Telegram())
@@ -529,14 +532,38 @@ def test_a_pause_lasts_until_resume_also_on_another_account(rig):
     rig.terminal.login = 8
     rig.tick()
     assert rig.opened() == [] and any("New trades stay off until you send /resume" in s for s in rig.said)
+    rig.terminal.equity = 8_400.0  # 16% down: a second reason, which belongs to one account
+    rig.tick()
+    assert rig.bot.store.get("halted") == DRAWDOWN
+    rig.terminal.login, rig.terminal.equity = 9, 10_000.0
+    rig.tick()
+    assert rig.opened() == [] and rig.bot.store.get("halted") == "paused by you"
+    rig.bot.store.set(paused="")  # as the version before this one kept it
+    rig.terminal.login = 10
+    rig.tick()
+    assert rig.opened() == []
+    rig.bot.command("/pause")
     rig.bot.command("/resume")
     rig.tick()
     assert len(rig.opened()) == 1
-    rig.bot.store.set(halted=DRAWDOWN)  # but this belongs to one account
+    rig.bot.store.set(halted=DRAWDOWN)
     rig.terminal.open_positions.clear()
-    rig.terminal.login = 9
+    rig.terminal.login = 11
     rig.tick()
     assert len(rig.opened()) == 2
+
+
+def test_a_long_wait_between_rounds_is_not_taken_for_a_hang(rig, monkeypatch):
+    def stop(_seconds):
+        raise KeyboardInterrupt
+
+    armed = []
+    monkeypatch.setattr(mt5_module, "watch_over", armed.append)
+    monkeypatch.setattr(mt5_module.time, "sleep", stop)
+    rig.bot.m = dataclasses.replace(rig.bot.m, poll_seconds=7200)
+    with pytest.raises(KeyboardInterrupt):
+        rig.bot.run()
+    assert armed == [mt5_module.STUCK_SECONDS + 7200]
 
 
 def test_another_product_with_a_similar_name_is_not_taken_for_gold(rig):
