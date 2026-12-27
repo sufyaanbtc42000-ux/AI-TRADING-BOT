@@ -2,15 +2,18 @@
 through this file, so that the rest can be tested without MetaTrader."""
 
 import statistics
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-TIMEFRAMES = {"15m": 15, "1h": 16385, "4h": 16388, "1d": 16408}  # MetaTrader's own numbers for them
-DONE = (10008, 10009, 10010)  # placed, done, done in part
+TIMEFRAMES = {"1m": 1, "15m": 15, "1h": 16385, "4h": 16388, "1d": 16408}  # MetaTrader's own numbers for them
+PARTIAL = 10010
+DONE = (10008, 10009, PARTIAL)  # placed, done, done in part
 UNCLEAR = (10012, 10031)  # timed out, no connection: the order may or may not have gone through
 MARKET_CLOSED = 10018
 BAD_FILLING = 10030
 FILLINGS = (0, 1, 2)  # fill or kill, immediate or cancel, return
+TICK_SECONDS = 60  # how long to wait for one symbol's ticks
 
 
 class Mt5Error(Exception):
@@ -62,6 +65,16 @@ class Position:
 class Answer:
     code: int
     comment: str
+    volume: float = 0.0  # lots that were traded
+
+
+@dataclass(frozen=True)
+class Costs:
+    """What the broker takes, as shares of the price. Commission is not in it."""
+
+    spread: float  # between buying and selling
+    long: float = 0.0  # financing for each night a bought position is held; below 0 is paid by you
+    short: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -135,17 +148,41 @@ class Terminal:
             self._fail(f"No {timeframe} candles for {symbol}")
         return [[int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])] for r in rates]
 
-    def spread(self, symbol: str, timeframe: str) -> float:
-        """The usual spread as a share of the price, from the candles' own records of it."""
-        rates = self.mt5.copy_rates_from_pos(symbol, TIMEFRAMES[timeframe], 1, 2000)
-        info = self.mt5.symbol_info(symbol)
-        if rates is None or not len(rates) or info is None:
-            self._fail(f"No spread for {symbol}")
-        usual = statistics.median(int(r[6]) for r in rates) * info.point / float(rates[-1][4])
-        if usual > 0:
-            return usual
-        bid, ask = self.tick(symbol)  # some brokers keep no record of it
-        return (ask - bid) / bid
+    def most_bars(self) -> int:
+        """How many candles MetaTrader hands out at most: "Max. bars in chart" in its options."""
+        info = self.mt5.terminal_info()
+        if info is None:
+            self._fail("No answer from MetaTrader 5")
+        return info.maxbars if info.maxbars > 0 else 10**9
+
+    def costs(self, symbol: str) -> Costs:
+        """The spread is measured on ticks from each of the last 24 trading hours, because
+        candles only keep their lowest one."""
+        mt5, info = self.mt5, self.mt5.symbol_info(symbol)
+        hours = mt5.copy_rates_from_pos(symbol, TIMEFRAMES["1h"], 1, 24)
+        if info is None or hours is None or not len(hours):
+            self._fail(f"Could not read the costs of {symbol}")
+        price, seen, until = float(hours[-1][4]), [], time.monotonic() + TICK_SECONDS
+        for hour in hours:
+            while True:
+                ticks = mt5.copy_ticks_from(symbol, int(hour[0]), 100, mt5.COPY_TICKS_INFO)
+                gaps = [float(t[2] - t[1]) for t in (() if ticks is None else ticks)
+                        if 0 < t[1] <= t[2] and t[0] < hour[0] + 3600]
+                if gaps or time.monotonic() >= until:
+                    break
+                time.sleep(2)  # MetaTrader has to load them first
+            seen += [statistics.mean(gaps)] if gaps else []
+        if len(seen) < 8:  # no ticks to be had: the lowest spread of each minute comes nearest
+            minutes = mt5.copy_rates_from_pos(symbol, TIMEFRAMES["1m"], 1, 5000)
+            seen = [int(m[6]) * info.point for m in (() if minutes is None else minutes)]
+        spread = statistics.median(seen) if seen else 0.0
+        if not spread > 0:  # some brokers keep no record of it
+            bid, ask = self.tick(symbol)
+            spread = ask - bid
+        yearly = 1 / 36000  # percent a year, by the banks' year of 360 days
+        night = {mt5.SYMBOL_SWAP_MODE_POINTS: info.point / price, mt5.SYMBOL_SWAP_MODE_INTEREST_CURRENT: yearly,
+                 mt5.SYMBOL_SWAP_MODE_INTEREST_OPEN: yearly}.get(info.swap_mode, 0.0)
+        return Costs(spread / price, info.swap_long * night, info.swap_short * night)
 
     def tick(self, symbol: str) -> tuple[float, float]:
         tick = self.mt5.symbol_info_tick(symbol)
@@ -179,7 +216,7 @@ class Terminal:
         request = {**request, "action": self.mt5.TRADE_ACTION_DEAL, "deviation": 30,
                    "type_time": self.mt5.ORDER_TIME_GTC}
         result = self.mt5.order_send(request)
-        return None if result is None else Answer(result.retcode, result.comment)
+        return None if result is None else Answer(result.retcode, result.comment, result.volume)
 
     def open(self, symbol: str, side: int, volume: float, price: float, sl: float, tp: float,
              magic: int, comment: str, filling: int) -> Answer | None:
@@ -233,5 +270,6 @@ class Terminal:
         if not ends:
             return None
         profit = sum(d.profit + d.swap + d.commission + d.fee for d in deals)
-        reasons = {self.mt5.DEAL_REASON_SL: "stop-loss", self.mt5.DEAL_REASON_TP: "target reached"}
+        reasons = {self.mt5.DEAL_REASON_SL: "stop-loss", self.mt5.DEAL_REASON_TP: "target reached",
+                   self.mt5.DEAL_REASON_SO: "closed by the broker, the margin ran out"}
         return profit, reasons.get(ends[-1].reason, "closed")

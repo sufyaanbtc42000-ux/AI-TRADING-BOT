@@ -10,7 +10,7 @@ from bot.mt5 import DRAWDOWN, MAGIC, Mt5Bot, magic
 from bot.store import Store
 from bot.styles import MODERATE, NITRO, SNIPER, Setup, leave, setup
 from bot.telegram import Telegram
-from bot.terminal import Account, Answer, Mt5Error, Position, Symbol
+from bot.terminal import Account, Answer, Costs, Mt5Error, Position, Symbol
 
 GOLD, CHAT = "XAUUSD.s", "42"
 
@@ -26,7 +26,7 @@ class FakeTerminal:
         self.moves = {"BTCUSD": 0.01, "ETHUSD": -0.08, "SOLUSD": 0.05, "XRPUSD": 0.03}
         self.price = {name: (100.0, 100.1) for name in self.names}
         self.open_positions, self.sent, self.answers, self.outcomes = [], [], [], {}
-        self.down, self.login, self.connected = False, 7, True
+        self.down, self.login, self.server, self.connected = False, 7, "Broker-Demo", True
         self.past = []
         self.per_lot = 100.0  # one lot loses this per 1.0 of price
         self.volume_min = 0.01
@@ -34,7 +34,7 @@ class FakeTerminal:
     def account(self):
         if self.down:
             raise Mt5Error("Cannot reach MetaTrader 5")
-        return Account(self.login, "Broker-Demo", "USD", self.equity, self.equity, self.real,
+        return Account(self.login, self.server, "USD", self.equity, self.equity, self.real,
                        self.hedging, self.allowed, self.connected)
 
     def symbols(self):
@@ -71,9 +71,14 @@ class FakeTerminal:
     def shut(self, pos, price, filling):
         self.sent.append(("close", pos.symbol, pos.ticket))
         answer = self.answers.pop(0) if self.answers else Answer(10009, "done")
-        if answer and answer.code == 10009:
-            self.open_positions.remove(pos)
-            self.outcomes[pos.ticket] = (12.5, "closed")
+        if answer and answer.code in (10009, 10010):
+            at = next(i for i, p in enumerate(self.open_positions) if p.ticket == pos.ticket)
+            left = round(self.open_positions[at].volume - (answer.volume or pos.volume), 8)
+            if left > 0:
+                self.open_positions[at] = dataclasses.replace(self.open_positions[at], volume=left)
+            else:
+                del self.open_positions[at]
+                self.outcomes[pos.ticket] = (12.5, "closed")
         return answer
 
     def outcome(self, ticket):
@@ -88,8 +93,11 @@ class FakeTerminal:
         self.open_positions[at] = dataclasses.replace(pos, sl=sl)
         return Answer(10009, "done")
 
-    def spread(self, symbol, timeframe):
-        return 0.0005
+    def most_bars(self):
+        return 100_000
+
+    def costs(self, symbol):
+        return Costs(0.0005)
 
 
 class Rig:
@@ -696,7 +704,7 @@ def test_asking_can_be_switched_off(rig):
     rig.terminal.price[GOLD] = (100.0, 100.1)
     rig.terminal.volume_min, rig.bot.names = 1.3, {}
     rig.tick()
-    assert "Skipped a nitro" in rig.said[-1] and "smallest trade" in rig.said[-1]
+    assert "NITRO skipped a signal on" in rig.said[-1] and "smallest trade" in rig.said[-1]
     rig.bot.command("/on all")
     assert rig.bot.off("ask")  # "all" is about what is traded
 

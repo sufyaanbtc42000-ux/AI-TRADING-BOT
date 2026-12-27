@@ -147,17 +147,21 @@ ones could lose 6% of the account, after a 3% loss in one day, and after a 15%
 fall from the peak (until you send `/resume`). These limits count the whole
 account, including trades you place by hand, but the bot only ever closes its own.
 
-Results on Bitstamp prices with costs, in R (1R is what one trade risks), BTC / ETH:
+Results on Bitstamp's past prices, in R (1R is what one trade risks). The first three
+styles traded the three biggest movers out of ten coins, as the bot does:
 
-| Style | Period | Total | Worst losing run |
-| --- | --- | --- | --- |
-| `nitro` | 200 days | −129 / −57 | −150 / −79 |
-| `moderate` | 680 days | +1 / +16 | −32 / −24 |
-| `sniper` | 890 days | −8 / +15 | −12 / −9 |
-| `ema` | 580 days | +48 / +41 | −17 / −15 |
+| Style | Traded on | Period | Trades | Total | Worst losing run |
+| --- | --- | --- | --- | --- | --- |
+| `nitro` | biggest movers | 200 days | 973 | −149 | −182 |
+| `moderate` | biggest movers | 680 days | 457 | −95 | −120 |
+| `sniper` | biggest movers | 710 days | 199 | +11 | −25 |
+| `ema` | BTC | 580 days | 247 | +41 | −15 |
 
-`nitro` loses clearly. `ema` did best, but its settings were chosen on part of the
-same prices. None of this is evidence that a style will make money.
+Each trade paid one and a half spreads (a spread is taken as 0.05% for BTC, 0.1% for ETH
+and 0.15% for other coins), but no overnight financing. `nitro` and `moderate` lose clearly.
+`sniper` is too close to zero to tell. `ema` did best, but its settings were chosen on part
+of the same prices. Gold is not in this table: the bot tests it on your broker's own prices.
+None of this is evidence that a style will make money.
 
 ### Switches on Telegram
 
@@ -192,14 +196,25 @@ and are still closed by their own rules. A switch takes effect within 15 seconds
 
 ### The backtest and the argument about each trade
 
-Once a week, and the first time it runs, the bot tests every style on your own broker's
-past prices, in the background. `/backtest` starts it now, `/lessons` shows the result. In
-a Command Prompt: `.venv\Scripts\python -m bot mt5-backtest`.
+The bot tests every style on your own broker's past prices, in the background: the first
+time it runs, and then once a week. MetaTrader has to load those prices first, so a test can
+take half an hour. **Until the first one is done, the bot asks you before each trade.**
+`/backtest` starts a test now, `/lessons` shows the result. In a Command Prompt:
+`.venv\Scripts\python -m bot mt5-backtest`.
+
+The test follows the bot's own rules. The coins count together, and only while they were
+among the three biggest movers. Each trade pays one and a half spreads, measured over your
+broker's last 24 trading hours, and the financing of every night. Commission is not counted:
+if your account pays any, results are worse than shown. A style that could not be tested
+keeps its earlier result and is tried again the next day. If that is because MetaTrader hands
+out too few candles, raise "Max. bars in chart" there, under Tools, Options, Charts, and
+restart it.
 
 Before a trade, a **bull** and a **bear** argue from that evidence and a **judge** rules:
 
-- A style that lost money on that symbol is left alone.
-- A style whose trades against the longer trend lost money is not followed there.
+- A style that clearly lost money in a place is left alone there. If it lost only a little,
+  the bot asks you.
+- A style whose trades against the longer trend clearly lost money does not trade against it.
 - After ten real trades, the style's own results on your account count as well.
 - When it is close, the bot asks you, with buttons.
 
@@ -207,21 +222,26 @@ They are fixed rules that weigh numbers, not an AI model: they give the same ans
 time, cost nothing and send nothing anywhere. They can only turn a trade down. `/why` shows
 the last arguments, `/off judge` switches them off.
 
-The backtest counts one and a half spreads per trade but no overnight financing, and it is
-judged on the same past it learnt from, so expect real results to be worse.
+In a check on ten coins, where the judge knew only what came before each week, it kept
+`nitro` and `moderate` out while they lost 79R and 56R. `sniper` came out about the same as
+without it. So did `ema` if every question was answered with yes, but without answers `ema`
+made less. So the judge filters out what clearly fails. It does not make a style profitable.
 
 **Trailing stop.** Once a trade is one stop distance ahead, its stop-loss can follow the
-price. In tests on BTC and ETH this made most styles worse, so the bot only does it for a
-style and symbol where your broker's history favours it. `/off trail` stops it altogether.
+price. In tests that helped some styles and hurt others, so the bot only does it where your
+broker's history favours it. This is settled when a trade opens. `/off trail` stops it
+altogether.
 
 **Rest after losses.** After three losses in a row on one symbol a style leaves that symbol
-alone for 24 hours (`cooldown_losses` and `cooldown_hours` in `config.toml`).
+alone for 24 hours (`cooldown_losses` and `cooldown_hours` in `config.toml`). `/on nitro`
+ends nitro's rest.
 
 ### Reports on Telegram
 
-`/menu` shows buttons for everything. `/profit` gives results per style, `/daily` per day,
-`/trades` the last ten, `/close` closes a trade. A daily report comes after 00:00 UTC: if it
-does not, the bot or the PC is not running.
+`/menu` shows buttons for everything. `/profit` gives results per style, `/daily` per day and
+`/trades` the last ten. `/close` lists the open trades to close, and `/close gold`,
+`/close nitro` or `/close all` closes them at once. A daily report comes after 00:00 UTC: if
+it does not, the bot or the PC is not running.
 
 ### Keeping the MetaTrader 5 bot running
 

@@ -524,12 +524,15 @@ def cmd_mt5_backtest(cfg: config.Config, _args) -> None:
     from .mt5test import study
     from .terminal import Mt5Error, Terminal
 
-    print("Testing the styles on your broker's past prices. This takes a few minutes.\n", flush=True)
+    print("Testing the styles on your broker's past prices. MetaTrader has to load them first, so this can "
+          "take half an hour.\n", flush=True)
     try:
         bot = Mt5Bot(cfg, Store(":memory:", 0.0), Terminal(), Telegram())
         result = study(bot, lambda line: print(line, flush=True))
     except Mt5Error as e:
         raise config.ConfigError(str(e)) from e
+    for what, why in result["missing"].items():
+        print(f"{what.replace(':', ' on ', 1)}: not tested, {why}")
     if not result["lessons"]:
         raise config.ConfigError("Nothing could be tested. The old lessons are kept.")
     mt5_study().save(result)
