@@ -952,6 +952,7 @@ def test_ctrl_c_while_the_bot_is_still_starting_stops_it(cfg, monkeypatch):
     monkeypatch.setattr(cli, "start", start)
     monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
     monkeypatch.setattr(Telegram, "send", lambda _self, text: sent.append(text))
+    monkeypatch.setattr(cli, "open_store", lambda _cfg: Store(":memory:", 1000.0))  # not your own records
     cli.cmd_run(cfg, None)
     assert sent == ["Bot stopped by you"] and len(tries) == 1
 

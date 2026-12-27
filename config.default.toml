@@ -56,3 +56,6 @@ risk_sniper = 0.005
 risk_ema = 0.01
 max_open_risk = 0.06      # no new trade while the open ones could lose more than this together
 max_spread = 0.2          # skip a trade whose spread is more than this share of its stop distance
+# After this many losses in a row on one symbol, a style leaves that symbol alone for a while.
+cooldown_losses = 3       # 0 switches this off
+cooldown_hours = 24

@@ -1,6 +1,7 @@
 import argparse
 import dataclasses
 import errno
+import faulthandler
 import logging
 import logging.handlers
 import os
@@ -431,13 +432,19 @@ def cmd_backtest(cfg: config.Config, args) -> None:
     print("Past results do not predict future results.")
 
 
+def mt5_study():
+    from .mt5test import Study
+
+    return Study(config.ROOT / "data" / "lessons.json", [sys.executable, "-m", "bot", "mt5-backtest"])
+
+
 def mt5_bot(cfg: config.Config, telegram: Telegram):
     from .mt5 import Mt5Bot
     from .terminal import Terminal
 
     folder = config.ROOT / "data"
     folder.mkdir(exist_ok=True)
-    return Mt5Bot(cfg, Store(folder / "mt5.db", 0.0), Terminal(), telegram)
+    return Mt5Bot(cfg, Store(folder / "mt5.db", 0.0), Terminal(), telegram, mt5_study())
 
 
 def mt5_account(bot) -> str:
@@ -454,6 +461,7 @@ def mt5_account(bot) -> str:
 
 
 def cmd_mt5(cfg: config.Config, _args) -> None:
+    from .mt5 import STUCK_SECONDS, watch_over
     from .terminal import Mt5Error
 
     setup_logging()
@@ -465,6 +473,7 @@ def cmd_mt5(cfg: config.Config, _args) -> None:
     try:
         bot = mt5_bot(cfg, telegram)
         while True:
+            watch_over(STUCK_SECONDS)
             try:
                 signed_in = mt5_account(bot)
                 break
@@ -509,6 +518,31 @@ def cmd_mt5_check(cfg: config.Config, _args) -> None:
             print("Telegram: NOT set up in .env")
     except Mt5Error as e:
         raise config.ConfigError(str(e)) from e
+
+
+def cmd_mt5_backtest(cfg: config.Config, _args) -> None:
+    """Test the styles on the broker's own past prices. The running bot also starts this by
+    itself once a week. It only reads: no order is ever sent from here."""
+    from .mt5 import Mt5Bot, watch_over
+    from .mt5test import study
+    from .terminal import Mt5Error, Terminal
+
+    print("Testing the styles on your broker's past prices. MetaTrader has to load them first, so this can "
+          "take half an hour.\n", flush=True)
+    watch_over(2 * 3600)
+    try:
+        bot = Mt5Bot(cfg, Store(":memory:", 0.0), Terminal(), Telegram())
+        result = study(bot, lambda line: print(line, flush=True))
+    except Mt5Error as e:
+        raise config.ConfigError(str(e)) from e
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    for what, why in result["missing"].items():
+        print(f"{what.replace(':', ' on ', 1)}: not tested, {why}")
+    if not result["lessons"]:
+        raise config.ConfigError("Nothing could be tested. The old lessons are kept.")
+    mt5_study().save(result)
+    print("\nSaved. The bot uses it from its next round. Past prices are no promise.")
 
 
 def mt5_running() -> bool:
@@ -562,6 +596,7 @@ def main() -> None:
     add("resume", cmd_resume, "allow new trades again")
     add("telegram-id", cmd_telegram_id, "find your Telegram chat id")
     add("mt5", cmd_mt5, "trade your MetaTrader 5 account")
+    add("mt5-backtest", cmd_mt5_backtest, "test the MetaTrader 5 styles on your broker's past prices")
     add("mt5-check", cmd_mt5_check, "test MetaTrader 5, your broker's symbols and Telegram")
     add("stopped", cmd_stopped, "check that the bot is not running")
     sub = add("autostart", cmd_autostart, "start the bot when you sign in to Windows")

@@ -12,6 +12,18 @@ FLUSH_SECONDS = 15
 MAX_REFUSALS = 5
 
 
+class Message(str):
+    """A text with buttons under it: rows of (label, command) pairs. Pressing one is the
+    same as typing its command."""
+
+    buttons: list[list[tuple[str, str]]]
+
+    def __new__(cls, text: str, buttons=()):
+        made = super().__new__(cls, text)
+        made.buttons = [list(row) for row in buttons]
+        return made
+
+
 class Telegram:
     def __init__(self, token: str = "", chat_id: str = "", prefix: str = ""):
         self.token = token.strip()
@@ -34,7 +46,7 @@ class Telegram:
         """Queue a message. flush() delivers it, so that sending never delays an order."""
         log.info("Alert: %s", text.replace("\n", " | "))
         if self.configured:
-            self.outbox.append(f"{self.prefix}{text}"[:4000])
+            self.outbox.append(Message(f"{self.prefix}{text}"[:4000], getattr(text, "buttons", ())))
 
     def send_once(self, key: str, text: str, every: float = 6 * 3600) -> None:
         """Like send(), but at most once per `every` seconds for each key."""
@@ -53,7 +65,11 @@ class Telegram:
         give_up = time.monotonic() + FLUSH_SECONDS
         while self.outbox and self.retry_at <= time.monotonic() < give_up:
             try:
-                reply = self.call("sendMessage", chat_id=self.chat_id, text=self.outbox[0])
+                first = self.outbox[0]
+                rows = [[{"text": label, "callback_data": data} for label, data in row]
+                        for row in getattr(first, "buttons", ())]
+                extra = {"reply_markup": {"inline_keyboard": rows}} if rows else {}
+                reply = self.call("sendMessage", chat_id=self.chat_id, text=str(first), **extra)
                 ok, why = reply.get("ok"), reply.get("description")
                 code = int(reply.get("error_code") or 0)
                 wait = float((reply.get("parameters") or {}).get("retry_after") or 60)

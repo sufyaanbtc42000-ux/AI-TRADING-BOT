@@ -131,7 +131,7 @@ On a demo account it trades at once. On a real account it refuses to start until
 If you sign MetaTrader 5 in to another account while the bot runs, it tells you,
 counts its limits afresh, and opens nothing on a real account without that line.
 
-### Three styles on one account
+### Four styles on one account
 
 | Style | Candles | Idea | Risk per trade |
 | --- | --- | --- | --- |
@@ -147,9 +147,21 @@ ones could lose 6% of the account, after a 3% loss in one day, and after a 15%
 fall from the peak (until you send `/resume`). These limits count the whole
 account, including trades you place by hand, but the bot only ever closes its own.
 
-On real prices for BTC and ETH, with costs, each style came out near break-even
-over the period tested, some a little up and some a little down. Nothing here is
-evidence that a style makes money, and `nitro` pays the most in spread.
+Results on Bitstamp's past prices, in R (1R is what one trade risks). The first three
+styles traded the three biggest movers out of ten coins, as the bot does:
+
+| Style | Traded on | Period | Trades | Total | Worst losing run |
+| --- | --- | --- | --- | --- | --- |
+| `nitro` | biggest movers | 200 days | 973 | −149 | −182 |
+| `moderate` | biggest movers | 680 days | 457 | −95 | −120 |
+| `sniper` | biggest movers | 710 days | 199 | +11 | −25 |
+| `ema` | BTC | 580 days | 247 | +41 | −15 |
+
+Each trade paid one and a half spreads (a spread is taken as 0.05% for BTC, 0.1% for ETH
+and 0.15% for other coins), but no overnight financing. `nitro` and `moderate` lose clearly.
+`sniper` is too close to zero to tell. `ema` did best, but its settings were chosen on part
+of the same prices. Gold is not in this table: the bot tests it on your broker's own prices.
+None of this is evidence that a style will make money.
 
 ### Switches on Telegram
 
@@ -182,23 +194,78 @@ These trades break the rules they were tested with, so expect them to do worse.
 Switching something off stops new trades only. Open trades keep their stop-loss
 and are still closed by their own rules. A switch takes effect within 15 seconds.
 
+### The backtest and the argument about each trade
+
+The bot tests every style on your own broker's past prices, in the background: the first
+time it runs, and then once a week. MetaTrader has to load those prices first, so a test can
+take half an hour. **Until the first one is done, the bot asks you before each trade.**
+`/backtest` starts a test now, `/lessons` shows the result. In a Command Prompt:
+`.venv\Scripts\python -m bot mt5-backtest`.
+
+The test follows the bot's own rules. The coins count together, and only while they were
+among the three biggest movers. Each trade pays one and a half spreads, measured over your
+broker's last 24 trading hours, and the financing of every night. Commission is not counted:
+if your account pays any, results are worse than shown. A style that could not be tested
+keeps its earlier result and is tried again the next day. If that is because MetaTrader hands
+out too few candles, raise "Max. bars in chart" there, under Tools, Options, Charts, and
+restart it.
+
+Before a trade, a **bull** and a **bear** argue from that evidence and a **judge** rules:
+
+- A style that clearly lost money in a place (10R in all, or 0.05R per trade in 30 trades or
+  more) is left alone there. If it lost less than that in 30 trades or more, the bot asks you
+  at best. Fewer than 30 trades say too little, and then count neither for nor against it.
+- A style whose trades against the longer trend clearly lost money does not trade against it.
+- After ten real trades, the style's own results on your account count as well. Bad ones speak
+  against it anywhere, good ones only where the backtest is not against it.
+- When it is close, the bot asks you, with buttons.
+
+They are fixed rules that weigh numbers, not an AI model: they give the same answer every
+time, cost nothing and send nothing anywhere. They can only turn a trade down. `/why` shows
+the last arguments, `/off judge` switches them off.
+
+In a check on ten coins, where the judge knew only what came before each week, it kept
+`nitro` and `moderate` out while they lost 79R and 56R. `sniper` came out about the same as
+without it. So did `ema` if every question was answered with yes, but without answers `ema`
+made less. So the judge filters out what clearly fails. It does not make a style profitable.
+
+**Trailing stop.** Once a trade is one stop distance ahead, its stop-loss can follow the
+price. In tests that helped some styles and hurt others, so the bot only does it where your
+broker's history favours it. This is settled when a trade opens. `/off trail` stops it
+altogether.
+
+**Rest after losses.** After three losses in a row on one symbol a style leaves that symbol
+alone for 24 hours (`cooldown_losses` and `cooldown_hours` in `config.toml`). `/on nitro`
+ends nitro's rest.
+
+### Reports on Telegram
+
+`/menu` shows buttons for everything. `/profit` gives results per style, `/daily` per day and
+`/trades` the last ten. `/close` lists the open trades to close, and `/close gold`,
+`/close nitro` or `/close all` closes them at once. A daily report comes after 00:00 UTC: if
+it does not, the bot or the PC is not running.
+
 ### Keeping the MetaTrader 5 bot running
 
 - Run `autostart-mt5.bat` once. From then on the bot starts whenever you sign in to
   Windows, and it opens MetaTrader 5 itself (`autostart-mt5.bat off` undoes it).
 - After a restart, such as a Windows update, nothing runs until someone signs in. To
   have the PC sign in by itself, press Win+R, run `netplwiz`, and untick "Users must
-  enter a user name and password". Anyone who can switch the PC on is then signed in.
+  enter a user name and password". If that box is missing, first turn off "only allow
+  Windows Hello sign-in for Microsoft accounts" under Settings, Accounts, Sign-in
+  options. Anyone who can switch the PC on is then signed in.
+- Run `always-on.bat` once: the PC no longer sleeps while it is plugged in, and a laptop
+  goes on with its lid closed (`always-on.bat off` undoes it).
 - To start again after a power cut, turn on "Restore on AC power loss" (or a similar
   name) in the PC's BIOS setup.
 - In MetaTrader 5, tick "Save password" when signing in, and leave Algo Trading on.
 
 ## Updating
 
-Stop the bot with Ctrl+C, run `update.bat`, then run `start.bat` again. It gets
-the latest code from the `main` branch on GitHub. Your `.env`, `config.toml`,
-`data/` and `logs/` are not touched. New settings appear in `config.default.toml`:
-copy any you want to change into your `config.toml`.
+Stop the bot with Ctrl+C, run `update.bat`, then run `start.bat` again, or `start-mt5.bat`
+for the MetaTrader 5 bot. It gets the latest code from the `main` branch on GitHub. Your
+`.env`, `config.toml`, `data/` and `logs/` are not touched. New settings appear in
+`config.default.toml`: copy any you want to change into your `config.toml`.
 
 To check the code yourself, run `.venv\Scripts\python -m pytest`. The tests use
 a simulated exchange and never touch your keys or the internet.

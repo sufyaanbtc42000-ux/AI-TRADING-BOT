@@ -76,6 +76,13 @@ class Store:
                 [(k, str(v)) for k, v in values.items()],
             )
 
+    def clear(self, *prefixes: str) -> None:
+        """Forget every value whose name begins like this."""
+        with self.db:
+            self.db.executemany(
+                "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1", [(p,) for p in prefixes]
+            )
+
     def next_nonce(self, at_least: int) -> int:
         """A request number that is higher than the last one given out, also if another
         window asks at the same moment."""
