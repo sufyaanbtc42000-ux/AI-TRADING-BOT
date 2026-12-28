@@ -80,6 +80,22 @@ def long_views(candles: list[list[float]]) -> list[int]:
     return [(f > s and c > t) - (f < s and c < t) for c, f, s, t in zip(closes, fast, slow, trend)]
 
 
+SETTLED = 200  # candles before the slowest of the three averages says anything
+AHEAD = 21  # candles after which a long view is judged: a month of trading days
+
+
+def view_record(candles: list[list[float]]) -> dict[int, tuple[int, int]]:
+    """How the long view did in these candles, for +1 and for -1: on how many of the candles
+    that pointed that way the price was further that way AHEAD candles later, and out of how many."""
+    record = {1: [0, 0], -1: [0, 0]}
+    views = long_views(candles) if len(candles) > SETTLED + AHEAD else []
+    for i in range(SETTLED, len(candles) - AHEAD):
+        if views[i]:
+            record[views[i]][0] += (candles[i + AHEAD][4] - candles[i][4]) * views[i] > 0
+            record[views[i]][1] += 1
+    return {side: (right, of) for side, (right, of) in record.items()}
+
+
 def enough(style: Style, candles) -> bool:
     return len(candles) >= (EMA_WARMUP if style is EMA else WARMUP)
 

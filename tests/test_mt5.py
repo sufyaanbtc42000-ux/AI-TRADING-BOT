@@ -661,7 +661,10 @@ def test_ordinary_chat_is_not_a_command(rig):
     rig.type("pause")
     rig.type("resume the film later")
     rig.tick()
-    assert rig.bot.store.get("halted") == "" and not any("Commands:" in s for s in rig.said)
+    assert rig.bot.store.get("halted") == mt5_module.PAUSED and not any("Commands:" in s for s in rig.said)
+    rig.type("resume")
+    rig.tick()
+    assert rig.bot.store.get("halted") == ""
 
 
 def test_a_lost_connection_is_not_blamed_on_the_algo_trading_button(rig, monkeypatch):

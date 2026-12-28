@@ -4,6 +4,7 @@ why the bot did or did not trade, the big picture and the news."""
 import dataclasses
 import json
 import sys
+import threading
 import time
 import types
 from datetime import datetime
@@ -16,7 +17,7 @@ from bot import config, mt5 as mt5_module, mt5test, news as news_module, styles
 from bot.mt5 import MAGIC, MENU, Mt5Bot, magic
 from bot.news import Event, News
 from bot.settings import AGGRESSIVE, SETTINGS
-from bot.styles import MODERATE, SWING, Setup, leave, long_views, setup
+from bot.styles import AHEAD, MODERATE, SETTLED, SWING, Setup, leave, long_views, setup, view_record
 from bot.telegram import Message, Telegram
 from bot.terminal import TIMEFRAMES, Account, Answer, Closed, Mt5Error, Position, Terminal
 
@@ -149,7 +150,9 @@ def test_aggressive_gold_is_shown_first_and_switched_on_with_a_yes(rig):
     assert rig.bot.s.on("trail_always") and (rig.bot.s.get("gold_lots"), rig.bot.s.get("gold_lots_strong")) == (0.10, 0.15)
     assert on.startswith(f"Aggressive gold is on.\nWhat a trade on {GOLD} would be right now")
     assert on.buttons[0] == [("Gold lots: 0.10", "~set gold_lots")]
-    back = rig.bot.command("/mode config")
+    asked = rig.bot.command("/mode config")  # how big gold sized by risk would be is not known here: that asks
+    assert asked.startswith("As in config.toml would raise:\n  Gold lots: from 0.10 to sized by risk\n") and rig.bot.s.changed()
+    back = rig.bot.command("/mode config yes")
     assert rig.bot.s.changed() == {} and back.startswith("All settings are as in config.toml again.")
     assert rig.bot.command("/mode config").startswith("Settings.") and rig.bot.command("/mode").startswith("Settings.")
     rig.terminal.real = True
@@ -193,8 +196,15 @@ def test_open_trades_may_carry_what_the_owner_set(rig):
     rig.bot.s.set("gold_lots", 2.5)  # 500 at the stop-loss: all that one trade may lose
     rig.plans = {"nitro": Setup(1, 2.0, 4.0), "moderate": Setup(1, 2.0, 0)}
     rig.tick()
-    assert [s[3] for s in rig.opened()] == [2.5, 0.5]  # config.toml's 6% leaves 100 for the second
-    assert "and the limit for all open trades leaves 100.00, so it is 0.5" in took(rig)[1]
+    # config.toml's 6% leaves 100 for the second: a fifth of its size, and that is no trade.
+    assert [s[3] for s in rig.opened()] == [2.5] and rig.bot.tally["moderate"]["ends"] == {mt5_module.ROOM: 1}
+    rig.bot.s.set("max_open_risk", 0.0749)  # a little less than half of it
+    rig.tick()
+    assert len(rig.opened()) == 1
+    rig.bot.s.set("max_open_risk", 0.075)  # 250 are left: half of it
+    rig.tick()
+    assert [s[3] for s in rig.opened()] == [2.5, 1.25]
+    assert "and the limit for all open trades leaves 250.00, so it is 1.25" in took(rig)[1]
     rig.terminal.open_positions.clear()
     rig.bot.s.set("max_open_risk", 0.15)
     rig.tick()
@@ -322,7 +332,7 @@ def test_a_bare_yes_needs_to_know_which_question(rig):
     rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly")}
     rig.tick()
     assert len(rig.bot.questions) == 4
-    assert rig.bot.command("/yes") == ("Which one? Open are question 1, 2, 3, 4. Press the button under the question, "
+    assert rig.bot.command("/yes") == ("Which one? Questions 1, 2, 3, 4 are open. Press the button under the question, "
                                        "or send /yes and its number.")
     assert rig.bot.command("/no").endswith("or send /no and its number.") and rig.opened() == []
     assert rig.bot.command("/yes 9") == "There is no open question with that number. It may have lapsed."
@@ -388,6 +398,88 @@ def test_sizes_says_what_each_style_would_trade_on_gold(rig):
     assert rig.bot.command("/sizes").startswith("MetaTrader 5 did not answer: No price")
 
 
+def test_sizes_and_a_signal_agree_when_the_open_trades_leave_little_room(rig):
+    rig.terminal.bars = lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)
+    rig.tick()
+    # A trade that could lose 540 of the 600 that all open trades may lose together.
+    rig.terminal.open_positions.append(Position(5, "BTCUSD", 1, 2.7, 100.0, 98.0, 0.0, MAGIC + 2, 10**9))
+    said = rig.bot.command("/sizes")
+    # 60 is less than half of what nitro, moderate, ema and swing would risk: for them that is no room at all.
+    assert "NITRO: stop-loss about 3.00 away. no trade: the open trades use up the risk the account may carry" in said
+    assert "MODERATE: stop-loss about 5.00 away. 0.12 lots, which lose 60.00 USD (0.6%) at the stop-loss" in said
+    assert "SNIPER: stop-loss about 4.00 away. 0.12 lots, which lose 48.00 USD (0.5%) at the stop-loss" in said
+    rig.terminal.open_positions[0] = Position(5, "BTCUSD", 1, 2.76, 100.0, 98.0, 0.0, MAGIC + 2, 10**9)  # 48 are left
+    said = rig.bot.command("/sizes")
+    assert "MODERATE: stop-loss about 5.00 away. no trade: the open trades use up the risk" in said
+    assert "SNIPER: stop-loss about 4.00 away. 0.12 lots, which lose 48.00 USD (0.5%) at the stop-loss" in said
+    rig.bars = rig.terminal.bars = lambda s, tf, n: [[rig.candle, 100, 101, 99, 100.0]]
+    rig.plans = {"moderate": Setup(1, 5.0, 0), "sniper": Setup(1, 4.0, 12.0)}
+    rig.tick()
+    assert [(o[1], o[3]) for o in rig.opened()] == [(GOLD, 0.12)] and "SNIPER took a trade" in took(rig)[0]
+    assert rig.bot.tally["moderate"]["ends"] == {mt5_module.ROOM: 1}
+    assert not any("MODERATE skipped" in s for s in rig.said)  # only /why tells, for a style that trades the movers too
+
+
+def test_a_gold_size_of_the_owners_is_cut_to_the_room_or_left(rig):
+    rig.terminal.bars = lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)
+    rig.tick()
+    # A trade that could lose 552 of the 600 that all open trades may lose together: 48 are left.
+    rig.terminal.open_positions.append(Position(5, "BTCUSD", 1, 2.76, 100.0, 98.0, 0.0, MAGIC + 2, 10**9))
+    rig.bot.s.set("gold_lots", 0.01)  # a size that fits is traded, however little room there is
+    said = rig.bot.command("/sizes")
+    assert "NITRO: stop-loss about 3.00 away. 0.01 lots, which lose 3.00 USD (0.0%) at the stop-loss\n" in said
+    rig.bot.s.set("gold_lots", 0.2)  # cut to the room, as long as half of it is left
+    said = rig.bot.command("/sizes")
+    assert ("NITRO: stop-loss about 3.00 away. 0.16 lots, which lose 48.00 USD (0.5%) at the stop-loss (0.2 lots would "
+            "risk 60.00 USD, and the limit for all open trades leaves 48.00, so it is 0.16)") in said
+    assert "MODERATE: stop-loss about 5.00 away. no trade: the open trades use up the risk the account may carry" in said
+    rig.bot.s.set("gold_lots", 0.4)
+    assert "NITRO: stop-loss about 3.00 away. no trade: the open trades use up the risk" in rig.bot.command("/sizes")
+    # What one trade may lose comes first: half of what is left of the size after that.
+    rig.bot.s.set("gold_lots", 5.0)
+    rig.bot.s.set("max_trade_risk", 0.009)  # 90: 0.3 lots for nitro, of which 0.16 fit
+    assert "NITRO: stop-loss about 3.00 away. 0.16 lots, which lose 48.00 USD" in rig.bot.command("/sizes")
+    rig.bot.s.set("max_trade_risk", 0.0102)  # 102: 0.34 lots, and 0.16 is less than half of that
+    assert "NITRO: stop-loss about 3.00 away. no trade: the open trades use up the risk" in rig.bot.command("/sizes")
+    # A signal is treated as /sizes says.
+    rig.bot.s.set("max_trade_risk", 0.05)
+    rig.bars = rig.terminal.bars = lambda s, tf, n: [[rig.candle, 100, 101, 99, 100.0]]
+    for lots, opened in ((0.4, []), (0.2, [0.16])):
+        rig.bot.s.set("gold_lots", lots)
+        rig.plans = {"nitro": Setup(1, 3.0, 6.0)}
+        rig.tick()
+        assert [o[3] for o in rig.opened()] == opened
+    assert rig.bot.tally["nitro"]["ends"] == {mt5_module.ROOM: 1, "taken": 1}
+
+
+def test_an_account_without_money_is_no_fault(rig):
+    rig.terminal.equity = 0.0
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    rig.tick()
+    assert rig.opened() == [] and not any("HALTED" in s or "Daily loss" in s for s in rig.said)
+    empty = [s for s in rig.said if "no money" in s]
+    assert empty == ["There is no money in the account, so no trade can be opened. /status shows which account "
+                     "MetaTrader is signed in to."]
+    assert rig.bot.tally["nitro"]["ends"] == {mt5_module.EMPTY: 2} and rig.bot.store.get("halted") == ""
+    why = rig.bot.command("/why")
+    assert "there is no money in the account (2)" in why and "/status shows which account MetaTrader is signed in to." in why
+    whole, rig.terminal.bars = rig.terminal.bars, lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)
+    assert "NITRO: stop-loss about 3.00 away. no trade: there is no money in the account\n" in rig.bot.command("/sizes")
+    on = rig.bot.command("/mode aggressive yes")  # what is said about it must not fail once it is set
+    assert on.startswith("Aggressive gold is on.") and "SWING: stop-loss about 5.00 away. no trade: there is no money" in on
+    rig.bot.command("/mode config")
+    rig.terminal.bars = whole
+    # Once money has come in, the limits count from there.
+    rig.terminal.equity = 5_000.0
+    rig.tick()
+    assert len(rig.opened()) == 1 and rig.bot.store.number("peak") == 5_000.0
+    rig.terminal.open_positions.clear()
+    rig.terminal.equity = 0.0
+    rig.tick(new_candle=False)
+    assert any(s.startswith("HALTED: equity 0.00 is 100.0% below its peak.") for s in rig.said)
+
+
 # The trailing stop and the entry price ---------------------------------------------
 
 
@@ -412,6 +504,35 @@ def test_the_stop_follows_every_trade_when_the_owner_says_so(rig, tmp_path):
     rig.bot.command("/off trail")  # the switch still ends it
     market.finish(108.0, 107.0)
     assert market.position.sl == 102.2
+
+
+@pytest.mark.parametrize("side, ahead", [(1, (102.1, 102.2)), (-1, (97.9, 98.0))])
+def test_a_trade_whose_stop_loss_was_taken_away_gets_one_at_its_entry_price(rig, tmp_path, side, ahead):
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BAD))
+    rig.bot.s.set("trail_always", 1.0)
+    market = Market(rig, side=side)
+    entry = market.position.price
+    rig.tick(new_candle=False)  # the bot has seen the trade with its stop-loss
+    rig.terminal.open_positions[0] = dataclasses.replace(market.position, sl=0.0)  # as the owner can in MetaTrader
+    sent = len(rig.terminal.sent)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 0.0 and len(rig.terminal.sent) == sent  # not far enough ahead: nothing to do
+    rig.terminal.price[GOLD] = ahead
+    rig.tick(new_candle=False)
+    assert market.position.sl == entry and rig.said[-1] == (
+        f"NITRO moved the stop-loss of {GOLD} to {entry:g}. That is its entry price or better: this trade can lose "
+        "no more than its costs.")
+
+
+def test_a_short_without_a_stop_loss_is_followed_by_the_candles_too(rig, tmp_path):
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
+    market = Market(rig, side=-1)
+    rig.tick(new_candle=False)  # the bot has seen the trade with its stop-loss
+    rig.terminal.open_positions[0] = dataclasses.replace(market.position, sl=0.0)
+    market.finish(100.5, 99.5, low=99.0)  # not one stop distance ahead yet
+    assert market.position.sl == 0.0
+    market.finish(99.5, 96.0, low=95.0)
+    assert market.position.sl == 97.0 and rig.said[-1].startswith(f"NITRO moved the stop-loss of {GOLD} to 97. That is")
 
 
 def test_the_stop_goes_to_the_entry_price_without_waiting_for_the_candle(rig, tmp_path):
@@ -519,19 +640,17 @@ def test_a_stop_is_not_sent_again_for_a_difference_no_broker_can_see(rig, tmp_pa
     assert len(rig.terminal.sent) == sent
 
 
-def test_the_long_view_keeps_its_stop_where_it_is(rig, tmp_path):
-    for trail, stop in ((BAD, 98.1), (BETTER, 100.2)):  # unless the backtest favours a trailing stop there
-        rig.terminal.open_positions.clear()
-        rig.terminal.price[GOLD] = (100.0, 100.1)
-        teach(rig, tmp_path, swing=lesson(GOOD, trail=trail))
-        rig.bot.s.set("trail_always", 1.0)
-        market = Market(rig, style="swing")
-        assert ("Once the price reaches" in took(rig)[-1]) == (trail is BETTER)
-        rig.terminal.price[GOLD] = (103.0, 103.1)
-        rig.tick(new_candle=False)
-        assert market.position.sl == 98.1  # and never between candles
-        market.finish(102.2, 102.0)
-        assert market.position.magic == MAGIC + 5 and market.position.sl == stop
+@pytest.mark.parametrize("trail, stop", [(BAD, 98.1), (BETTER, 100.2)])  # unless the backtest favours a trailing stop
+def test_the_long_view_keeps_its_stop_where_it_is(rig, tmp_path, trail, stop):
+    teach(rig, tmp_path, swing=lesson(GOOD, trail=trail))
+    rig.bot.s.set("trail_always", 1.0)
+    market = Market(rig, style="swing")
+    assert ("Once the price reaches" in took(rig)[-1]) == (trail is BETTER)
+    rig.terminal.price[GOLD] = (103.0, 103.1)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 98.1  # and never between candles
+    market.finish(102.2, 102.0)
+    assert market.position.magic == MAGIC + 5 and market.position.sl == stop
 
 
 def test_a_trade_that_was_open_before_is_not_followed_all_of_a_sudden(rig, tmp_path):
@@ -730,6 +849,22 @@ def test_the_long_view_reads_the_three_averages():
     assert long_views([*up, *trend(40, up[-1][4], -1.5)])[-1] == -1
 
 
+def test_the_long_views_record_counts_what_came_true():
+    up, down = trend(400, 100, 0.5), trend(400, 300, -0.5)
+    assert view_record(up) == {1: (179, 179), -1: (0, 0)} and view_record(down) == {1: (0, 0), -1: (179, 179)}
+    # The first 200 candles say nothing yet, and the last 21 cannot be judged yet.
+    assert (SETTLED, AHEAD) == (200, 21) and view_record(up[:221]) == view_record([]) == {1: (0, 0), -1: (0, 0)}
+    assert view_record(up[:222]) == {1: (1, 1), -1: (0, 0)}
+    # A rise that turns: the last calls before the top were wrong, the ones after it right.
+    assert view_record([*up, *trend(60, 300, -1.5)]) == {1: (184, 215), -1: (11, 11)}
+    assert view_record([*down, *trend(60, 100, 1.5)]) == {1: (11, 11), -1: (184, 215)}
+    # A price that stands still has not gone further. It is the closing price that counts.
+    still = [*up[:379], *[[0, 295.0, 296.0, 288.5, 289.5]] * 60]
+    assert view_record(still) == {1: (178, 218), -1: (0, 0)}
+    # Each day is judged by the candle 21 later: the newest one counts for the last day that can be judged.
+    assert view_record([*up[:-1], [0, 299.5, 300.5, 99.0, 100.0]]) == {1: (178, 179), -1: (0, 0)}
+
+
 def test_every_style_has_its_candles_and_the_longer_ones():
     for style in styles.STYLES.values():
         longer = mt5test.HIGHER[style.timeframe]
@@ -768,7 +903,7 @@ def test_a_slow_style_waits_longer_for_an_answer(rig, monkeypatch):
 
 def test_the_outlook_tells_where_each_symbol_is_heading(rig, tmp_path):
     teach(rig, tmp_path, crypto=True, swing=lesson(GOOD))
-    daily = {GOLD: trend(400, 100, 0.5), "BTCUSD": trend(400, 300, -0.5), "ETHUSD": trend(100, 100, 0.5)}
+    daily = {GOLD: trend(700, 100, 0.5), "BTCUSD": trend(700, 400, -0.5), "ETHUSD": trend(100, 100, 0.5)}
     whole = rig.terminal.bars
 
     def bars(symbol, timeframe, count):
@@ -779,24 +914,62 @@ def test_the_outlook_tells_where_each_symbol_is_heading(rig, tmp_path):
         return daily.get(symbol, [])[-count:]
 
     rig.terminal.bars = bars
-    rig.tick()
+    rig.tick()  # swing has the candles it needs
+    daily.update({GOLD: trend(400, 100, 0.5), "BTCUSD": trend(400, 300, -0.5)})  # fewer keep the sums below short
     said = rig.bot.command("/outlook")
     assert said.startswith("The big picture, from daily candles:\n")
-    assert f"{GOLD}: UP for more than 200 days. Price 300, 5 days +0.8%, 21 days +3.6%. SWING waits for its next signal there. " in said
-    assert "In the backtest it made +40R in 200 trades there, 60 of them won." in said
-    assert "BTCUSD: DOWN for more than 200 days. Price 100, 5 days -2.4%, 21 days -9.5%. SWING waits" in said
+    rose = f"{GOLD}: UP for at least 200 days. Price 300, 5 days +0.8%, 21 days +3.6%. Its past calls were right: UP on 100% of 179 days."
+    fell = "BTCUSD: DOWN for at least 200 days. Price 100, 5 days -2.4%, 21 days -9.5%. Its past calls were right: DOWN on 100% of 179 days."
+    assert f"{rose} SWING waits for its next signal there. In the backtest it made +40R in 200 trades there, 60 of them won.\n" in said
+    assert f"{fell} SWING waits" in said
     assert "ETHUSD: too few daily candles to say (100)" in said and "SOLUSD: too few daily candles to say (0)" in said
-    assert "not a forecast" in said and said.buttons[0] == [("News", "~news"), ("Lessons", "~lessons")]
+    assert "not a forecast. A call was right when the price was further that way 21 daily candles later. " in said
+    assert said.buttons[0] == [("News", "~news"), ("Lessons", "~lessons")]
     rig.terminal.open_positions.append(Position(9, GOLD, 1, 0.01, 290.0, 280.0, 0.0, MAGIC + 5, 10**9, 12.0))
     rig.bot.command("/off swing")
     said = rig.bot.command("/outlook")
-    assert f"{GOLD}: UP for more than 200 days. Price 300, 5 days +0.8%, 21 days +3.6%. SWING holds it long, now +12.00 USD." in said
-    assert "BTCUSD: DOWN for more than 200 days. Price 100, 5 days -2.4%, 21 days -9.5%. SWING does not trade it: switched off." in said
-    # A direction that began inside the candles at hand is dated.
+    assert f"{rose} SWING holds it long, now +12.00 USD." in said
+    assert f"{fell} SWING does not trade it: switched off." in said
+    # A direction that began inside the candles at hand is dated, and the calls before the turn were wrong.
     daily[GOLD] = [*trend(400, 100, 0.5), *trend(40, 300, -1.5)]
-    assert f"{GOLD}: DOWN for 12 days. Price 240, " in rig.bot.command("/outlook")
+    assert f"{GOLD}: DOWN for 12 days. Price 240, 5 days -3.0%, 21 days -11.6%. Its past calls were right: UP on 86% of 215 days. " in rig.bot.command("/outlook")
     daily[GOLD] = [*trend(400, 100, 0.5), *trend(20, 300, -1.5)]
     assert f"{GOLD}: no clear direction for 5 days. Price 270, " in rig.bot.command("/outlook")
+    daily[GOLD] = [*trend(400, 100, 0.5), *trend(60, 300, -1.5)]
+    assert "Its past calls were right: UP on 86% of 215 days, DOWN on 100% of 11 days. SWING" in rig.bot.command("/outlook")
+    # How long a direction has lasted is only known as far back as the averages say anything.
+    daily[GOLD] = [*trend(177, 100, 0.5), *trend(73, 188.5, -1.5)]
+    assert f"{GOLD}: DOWN for 49 days. " in rig.bot.command("/outlook")
+    daily[GOLD] = [*trend(176, 100, 0.5), *trend(74, 188, -1.5)]
+    assert f"{GOLD}: DOWN for at least 50 days. " in rig.bot.command("/outlook")
+    # Where no day pointed either way, nothing is said about past calls.
+    daily[GOLD] = [[0, 100.0, 101.0, 99.0, 100.0]] * 250
+    assert f"{GOLD}: no clear direction for at least 50 days. Price 100, 5 days +0.0%, 21 days +0.0%. SWING" in rig.bot.command("/outlook")
+    daily[GOLD] = trend(249, 100, 0.5)
+    assert f"{GOLD}: too few daily candles to say (249)" in rig.bot.command("/outlook")
+    daily[GOLD] = trend(250, 100, 0.5)
+    assert f"{GOLD}: UP for at least 50 days. Price 225, 5 days +1.1%, 21 days +4.9%. Its past calls were right: UP on 100% of 29 days. SWING" in rig.bot.command("/outlook")
+
+
+def test_the_long_view_says_so_when_metatrader_has_too_few_daily_candles(rig, tmp_path):
+    teach(rig, tmp_path, swing=lesson(GOOD))
+    daily, whole = {GOLD: trend(599, 40, 0.1)}, rig.terminal.bars  # a slow rise to where the price is now
+    rig.terminal.bars = lambda s, tf, n: daily[s][-n:] if tf == "1d" and s in daily else whole(s, tf, n)
+    rig.plans = {"swing": Setup(1, 2.0, 0)}
+    rig.tick()
+    told = (f"SWING cannot trade {GOLD} yet: MetaTrader 5 has only 599 of the 650 1d candles it needs. Scroll that "
+            "chart back in MetaTrader to load more.")
+    assert rig.opened() == [] and [s for s in rig.said if "cannot trade" in s] == [told]
+    assert f"SWING (1d candles): not on {GOLD} (MetaTrader has too few candles)" in rig.bot.status()
+    assert f"Its past calls were right: UP on 100% of 378 days. SWING does not trade it: {mt5_module.SHORT}." in rig.bot.command("/outlook")
+    why = rig.bot.command("/why")
+    assert 'Too few candles: scroll that chart back in MetaTrader 5 to load more, or raise "Max. bars in chart"' in why
+    rig.tick()
+    assert sum("cannot trade" in s for s in rig.said) == 1  # said once, not every round
+    daily[GOLD] = trend(600, 40, 0.1)  # the candle that was waiting still counts
+    rig.tick(new_candle=False)
+    assert [o[1] for o in rig.opened()] == [GOLD] and "SWING took a trade" in took(rig)[0]
+    assert mt5_module.SHORT not in rig.bot.status() and "Too few candles" not in rig.bot.command("/why")
 
 
 # News --------------------------------------------------------------------------------
@@ -825,6 +998,14 @@ def test_the_calendar_is_read_as_it_comes():
     ])
     assert news_module.read(text) == [Event(1798527600.0, "Earlier", "EUR", "Low"), Event(1798657200.0, "CPI m/m", "USD", "High")]
     assert Event(1798657200.0, "CPI m/m", "USD", "High").when() == "Wed 30 Dec 19:00"
+    # A time without its zone, or one that no calendar of this century holds, is left out.
+    odd = [{"title": "x", "country": "USD", "impact": "High", "date": d} for d in (
+        "2026-12-30T14:00:00", "9999-12-31T23:59:59-14:00", "0001-01-01T00:00:00+14:00", "1999-12-31T23:59:59+00:00",
+        "2100-01-01T00:00:00+00:00", "2000-01-01T00:00:01+00:00", "2099-12-31T23:59:59+00:00")]
+    assert [e.when() for e in news_module.read(json.dumps(odd))] == ["Sat 01 Jan 00:00", "Thu 31 Dec 23:59"]
+    long = news_module.read(json.dumps([{"title": "t" * 200, "country": "c" * 200, "impact": "i" * 200,
+                                         "date": "2026-12-30T14:00:00+00:00"}]))[0]
+    assert (len(long.title), len(long.currency), len(long.impact)) == (80, 8, 16)
 
 
 def test_big_news_for_the_dollar_is_near_only_inside_its_window(monkeypatch):
@@ -956,21 +1137,68 @@ def test_a_page_is_fetched_with_a_time_limit_and_a_size_limit(monkeypatch):
     asked = {}
 
     class Reply:
-        content, text = b"x" * 10, "the page"
+        pieces, encoding, read, closed = ["the p".encode(), "agé".encode()], None, 0, 0
 
         def raise_for_status(self):
             pass
+
+        def iter_content(self, size):
+            for piece in self.pieces:
+                Reply.read += len(piece)
+                yield piece
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            Reply.closed += 1
 
     def get(url, **kwargs):
         asked.update(kwargs, url=url)
         return Reply()
 
     monkeypatch.setattr(news_module.requests, "get", get)
-    assert news_module.get("https://example.com/feed", q="gold") == "the page"
+    assert news_module.get("https://example.com/feed", q="gold") == "the pagé" and Reply.closed == 1
     assert asked["timeout"] == news_module.TIMEOUT and asked["params"] == {"q": "gold"} and asked["url"] == "https://example.com/feed"
-    Reply.content = b"x" * (news_module.LIMIT + 1)
-    with pytest.raises(ValueError):
+    assert asked["stream"] is True  # or the whole of it would be read before its size is looked at
+    Reply.encoding = "latin-1"
+    assert news_module.get("https://example.com/feed") == "the pagÃ©"
+    # A page of exactly the limit is taken. Of a longer one, no more is read than shows that it is longer.
+    Reply.pieces, Reply.read = [b"x" * 1000] * (news_module.LIMIT // 1000), 0
+    assert len(news_module.get("https://example.com/feed")) == news_module.LIMIT
+    Reply.pieces, Reply.read, Reply.closed = [b"x" * 1000] * 50_000, 0, 0
+    with pytest.raises(ValueError, match="too big"):
         news_module.get("https://example.com/feed")
+    assert Reply.read == news_module.LIMIT + 1000 and Reply.closed == 1
+
+
+def test_a_site_that_never_finishes_does_not_hold_up_the_round(monkeypatch):
+    monkeypatch.setattr(news_module, "slow", [])
+    assert news_module.within(1, lambda a, b=0: a + b, 2, b=3) == 5
+    with pytest.raises(KeyError):
+        news_module.within(1, lambda: {}["x"])
+    stop = threading.Event()
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="no answer in time"):
+        news_module.within(0.05, stop.wait)
+    assert time.monotonic() - started < 1 and len(news_module.slow) == 1 and news_module.slow[0].daemon
+    with pytest.raises(TimeoutError, match="no answer in time"):
+        news_module.within(0.05, stop.wait)
+    # Two that hang are enough: nothing more is begun until one of them has ended.
+    begun = []
+    with pytest.raises(TimeoutError, match="earlier fetches have not ended"):
+        news_module.within(0.05, begun.append, 1)
+    assert begun == [] and len(news_module.slow) == 2
+    stop.set()
+    for thread in news_module.slow:
+        thread.join(1)
+    assert news_module.within(0.05, lambda: "again") == "again" and news_module.slow == []
+    # The calendar and the headlines both go through it.
+    waits = []
+    monkeypatch.setattr(news_module, "within", lambda seconds, work, *a, **k: waits.append(seconds) or work(*a, **k))
+    news = News(fetch=lambda url, **params: calendar((20, "CPI m/m", "USD", "High")) if url == news_module.CALENDAR else feed("One"))
+    news.refresh()
+    assert news.known and news.headlines("gold") == ["One"] and waits == [news_module.WHOLE] * 2
 
 
 def test_no_trade_is_opened_around_big_news(rig):
@@ -1044,6 +1272,34 @@ def test_news_tells_what_is_due_and_shows_headlines(rig):
     assert said.startswith("This week's calendar of economic news could not be fetched. Until it can, the bot trades without it.")
 
 
+def test_news_says_how_far_the_calendar_reaches(rig, monkeypatch):
+    def utc(text):
+        return datetime.fromisoformat(text + "+00:00").timestamp()
+
+    clock = [utc("2026-12-24T12:00")]  # a Thursday
+    monkeypatch.setattr(news_module.time, "time", lambda: clock[0])
+    week = json.dumps([{"title": "GDP q/q", "country": "USD", "date": "2026-12-23T13:30:00+00:00", "impact": "High"},
+                       {"title": "PCE m/m", "country": "USD", "date": "2026-12-25T13:30:00+00:00", "impact": "High"}])
+    rig.bot.news = News(fetch=lambda url, **params: feed() if params else week)
+    said = rig.bot.command("/news")
+    assert said.startswith("News for the dollar in the next three days (UTC):\n  Fri 25 Dec 13:30 BIG: PCE m/m\nThe bot opens")
+    assert rig.bot.news.covers(72) and rig.bot.news.covers(89.9) and not rig.bot.news.covers(90)  # to Monday 06:00
+    fetched = rig.bot.news.at
+    rig.bot.news.at = clock[0] - news_module.STALE  # one that is too old to rely on reaches nowhere
+    assert not rig.bot.news.covers(1)
+    rig.bot.news.at = fetched
+    clock[0] = utc("2026-12-25T06:00")  # three days from now is next week, which the calendar does not hold
+    said = rig.bot.command("/news")
+    assert said.startswith("News for the dollar in what is left of this week (UTC):\n  Fri 25 Dec 13:30 BIG: PCE m/m\n"
+                           "The calendar ends with this week. Next week's is read as soon as it is out.\nThe bot opens")
+    clock[0] = utc("2026-12-26T12:00")
+    assert rig.bot.command("/news").startswith(
+        "No news that moves the dollar much is due in what is left of this week.\nThe calendar ends with this week. "
+        "Next week's is read as soon as it is out.\nThe bot opens")
+    clock[0] = utc("2026-12-28T06:00")  # and then it is last week's
+    assert not rig.bot.news.covers(0) and rig.bot.command("/news").startswith("This week's calendar of economic news could not")
+
+
 def test_the_owner_hears_when_the_calendar_cannot_be_had(rig):
     text = [None]
 
@@ -1097,7 +1353,7 @@ def test_plain_words_are_understood_and_anything_else_gets_the_menu(rig):
     rig.type("status")
     rig.tick(new_candle=False)
     assert "account 7 on Broker-Demo" in rig.said[-1]
-    rig.type("Pause please")
+    rig.type("Pause")
     rig.tick(new_candle=False)
     assert rig.bot.store.get("halted") == mt5_module.PAUSED
     rig.type("how is it going?")
@@ -1114,6 +1370,200 @@ def test_plain_words_are_understood_and_anything_else_gets_the_menu(rig):
     for verb in mt5_module.VERBS - {"help", "on", "off"}:  # every word taken without a stroke is a command
         assert not str(rig.bot.command(f"/{verb}")).startswith("Commands:"), verb
     assert rig.bot.command("/on").startswith("Commands:") and rig.bot.command("/help").startswith("Commands:")
+
+
+def say(rig, text):
+    """What the bot answers to a message typed in Telegram."""
+    before = len(rig.said)
+    rig.type(text)
+    rig.tick(new_candle=False)
+    return rig.said[before:]
+
+
+def test_a_sentence_that_begins_with_a_command_word_is_not_a_command(rig):
+    rig.bot.store.set(**{"off:crypto": ""})
+    rig.tick()
+    rig.terminal.open_positions += [Position(5, GOLD, 1, 0.1, 100.0, 95.0, 0.0, MAGIC + 2, 10**9),
+                                    Position(6, "BTCUSD", 1, 0.1, 100.0, 95.0, 0.0, MAGIC + 4, 10**9)]
+    rig.bot.store.set(halted=mt5_module.DRAWDOWN, peak="20000.0")
+    menu = ["I only know the commands below. Press one, or send /help."]
+    for text in ("Resume tomorrow morning", "Pause please", "Backtest results please", "On it", "Off to bed", "off",
+                 "Yes please", "No trades today?", "yes 1 2", "Be careful", "be 5 6", "Set a reminder",
+                 "set max_trade_risk 0.1 now", "set max_trade_risk 0.1 yes please", "mode aggressive now",
+                 "mode quiet", "why did you not trade", "status report", "close?"):
+        assert say(rig, text) == menu, text
+    assert rig.bot.store.get("halted") == mt5_module.DRAWDOWN and rig.bot.store.get("peak") == "20000.0"
+    assert rig.bot.s.changed() == {} and rig.bot.pending is None and not rig.bot.store.get("off:ask")
+    # A trade is closed for words that name it, and for no others: with the stroke as without it.
+    for text in ("close call on gold today", "Close the gold trade?", "/close the gold trade", "/close gold now",
+                 "close everything", "/close 7", "close nitro soon"):
+        said = say(rig, text)
+        assert len(said) == 1 and said[0].startswith(f'No open trade fits "{text.lower().split(None, 1)[1]}".'), text
+        assert said[0].buttons[0] == [("moderate XAUUSD.s +0.00 USD", "close 5")]
+    assert len(rig.terminal.open_positions) == 2 and rig.terminal.sent == []
+    # The exact words of a command do count without the stroke.
+    assert say(rig, "off news")[0].startswith("Switched off: news") and rig.bot.off("news")
+    assert say(rig, "On news ask")[0].startswith("Switched on: news, ask") and not rig.bot.off("news")
+    assert say(rig, "set max_trade_risk")[0].startswith("Most one trade may lose: 5%")
+    assert say(rig, "set")[0].startswith("Settings.") and say(rig, "mode")[0].startswith("Settings.")
+    assert say(rig, "Set max_trade_risk 2%")[0].startswith("Most one trade may lose is now: 2%.")
+    assert say(rig, "mode aggressive")[0].startswith("Aggressive gold would set:")
+    assert say(rig, "mode aggressive yes")[0].startswith("Aggressive gold is on.")
+    assert say(rig, "mode config yes")[0].startswith("All settings are as in config.toml again.")
+    assert say(rig, "why new")[0].startswith("No candle has finished since the count began.")
+    assert say(rig, "be 5")[0].startswith(f"moderate {GOLD}: not yet.")
+    assert say(rig, "yes 4") == ["There is no open question with that number. It may have lapsed."]
+    assert say(rig, "Resume") == ["New trades are on."] and rig.bot.store.get("halted") == ""
+    assert say(rig, "close gold")[0] == f"moderate {GOLD}: closed" and [p.ticket for p in rig.terminal.open_positions] == [6]
+    assert say(rig, "close ema btcusd")[0] == "ema BTCUSD: closed" and rig.terminal.open_positions == []
+
+
+def test_a_typed_yes_answers_what_the_bot_asked_back(rig, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(mt5_module.time, "monotonic", lambda: clock[0])
+    rig.tick()
+    asked = say(rig, "/set max_trade_risk 10%")[0]
+    assert mt5_module.CONFIRM == 600  # ten minutes, as long as a question about a trade is open at least
+    assert asked.endswith("Change it?") and rig.bot.pending == (1000.0 + mt5_module.CONFIRM, "/set max_trade_risk 0.1 yes")
+    assert say(rig, "yes")[0].startswith("Most one trade may lose is now: 10%.") and rig.bot.pending is None
+    assert say(rig, "yes") == ["There is no open question with that number. It may have lapsed."]
+    say(rig, "/set max_trade_risk 20%")
+    assert say(rig, "No")[0].startswith("Nothing was changed.\nSettings.") and rig.bot.s.get("max_trade_risk") == 0.1
+    assert say(rig, "yes") == ["There is no open question with that number. It may have lapsed."]
+    # Only while nothing else has been said since, and not for ever.
+    say(rig, "/set max_trade_risk 20%")
+    say(rig, "/status")
+    assert say(rig, "yes") == ["There is no open question with that number. It may have lapsed."]
+    say(rig, "/set max_trade_risk 20%")
+    clock[0] += mt5_module.CONFIRM
+    assert say(rig, "yes") == ["There is no open question with that number. It may have lapsed."]
+    assert rig.bot.s.get("max_trade_risk") == 0.1
+    say(rig, "/set max_trade_risk 20%")
+    clock[0] += mt5_module.CONFIRM - 1
+    assert say(rig, "/yes")[0].startswith("Most one trade may lose is now: 20%.")
+    # The other two questions of this kind are answered the same way.
+    assert say(rig, "/mode aggressive")[0].startswith("Aggressive gold would set:")
+    assert rig.bot.pending[1] == "/mode aggressive yes" and say(rig, "yes")[0].startswith("Aggressive gold is on.")
+    say(rig, "/set max_open_risk 1%")
+    assert say(rig, "/mode config")[0].startswith("As in config.toml would raise:") and rig.bot.pending[1] == "/mode config yes"
+    assert say(rig, "yes")[0].startswith("All settings are as in config.toml again.") and rig.bot.s.changed() == {}
+
+
+def test_a_typed_yes_never_takes_a_trade_that_was_not_meant(rig, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(mt5_module.time, "monotonic", lambda: clock[0])
+    rig.plans = {"swing": Setup(1, 2.0, 0, "nearly")}
+    rig.tick()
+    rig.plans = {}
+    assert list(rig.bot.questions) == [1]
+    say(rig, "/set max_trade_risk 10%")
+    which = ["Which one? For the setting, press the button under it. For a trade, press the button under its "
+             "question, or send /yes and its number."]
+    assert say(rig, "yes") == which and say(rig, "/yes") == which  # and it stays open for the next word
+    assert rig.opened() == [] and rig.bot.s.get("max_trade_risk") == 0.05 and list(rig.bot.questions) == [1]
+    assert say(rig, "no")[0].endswith("or send /no and its number.") and list(rig.bot.questions) == [1]
+    press(rig, "~set max_trade_risk 0.1 yes")
+    rig.tick(new_candle=False)
+    assert rig.bot.s.get("max_trade_risk") == 0.1 and rig.opened() == []
+    # A number always means the trade. And once that question has lapsed, the setting is what is left.
+    say(rig, "/set max_trade_risk 20%")
+    assert say(rig, "/no 1") == [f"Left it: swing {GOLD}."] and rig.bot.pending is None
+    rig.plans = {"swing": Setup(1, 2.0, 0, "nearly")}
+    rig.tick()
+    rig.plans = {}
+    say(rig, "/set max_trade_risk 20%")
+    clock[0] += mt5_module.CONFIRM - 1
+    assert say(rig, "yes") == which
+    rig.bot.questions = {n: (clock[0], *q[1:]) for n, q in rig.bot.questions.items()}  # lapsed this moment
+    assert say(rig, "yes")[0].startswith("Most one trade may lose is now: 20%.") and rig.opened() == []
+
+
+def test_going_back_to_config_asks_before_it_raises_a_limit(rig):
+    rig.tick()
+    for text in ("/set max_trade_risk 0.5%", "/set max_drawdown 5%", "/set max_open_risk 10% yes", "/set trail_always on"):
+        rig.bot.command(text)
+    asked = rig.bot.command("/mode config")
+    assert asked == ("As in config.toml would raise:\n  Most one trade may lose: from 0.5% to 5% (500.00 USD now)\n"
+                     "  Stop altogether after falling: from 5% to 15% (1,500.00 USD now)\n"
+                     "That can lose more money than now. Change it?")
+    assert asked.buttons == [[("Yes, change them", "~mode config yes"), ("No", "~settings")]]
+    assert rig.bot.command("/mode config no") == asked and len(rig.bot.s.changed()) == 4
+    assert rig.bot.command("/mode config yes").startswith("All settings are as in config.toml again.")
+    assert rig.bot.s.changed() == {}
+    # What only goes down needs no yes.
+    for text in ("/set max_open_risk 10% yes", "/set max_drawdown 30% yes", "/set daily_loss_limit 10% yes"):
+        rig.bot.command(text)
+    assert rig.bot.command("/mode config").startswith("All settings are as in config.toml again.")
+
+
+def test_going_back_to_gold_sized_by_risk_asks_when_that_is_a_bigger_trade(rig):
+    rig.bot.s.set("gold_lots", 0.01)  # before MetaTrader has told which account this is, nothing can be worked out
+    assert rig.bot.command("/set gold_lots 0").endswith("Change it?")
+    rig.bot.s.set("gold_lots", 0.0)
+    rig.terminal.bars = lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)
+    rig.tick()
+    # By risk, nitro would trade 0.66 lots on this account: 200 of it, with a stop-loss 3.00 away.
+    assert rig.bot.command("/set gold_lots").startswith("Gold lots: sized by risk (up to 0.66 lots today)\n")
+    assert rig.bot.command("/set gold_lots 0").startswith("Gold lots is now: sized by risk.")  # as it is: no question
+    rig.bot.command("/set gold_lots 0.01 yes")
+    assert rig.bot.command("/set gold_lots").startswith("Gold lots: 0.01\n")
+    asked = rig.bot.command("/set gold_lots 0")
+    assert asked == ("Gold lots: from 0.01 to sized by risk (up to 0.66 lots today).\n"
+                     "That can lose more money than now. Change it?")
+    assert asked.buttons == [[("Yes, change it", "~set gold_lots 0 yes"), ("No", "~settings")]]
+    assert rig.bot.s.get("gold_lots") == 0.01
+    rig.bot.command("/set gold_lots 0.66 yes")  # as big as that already
+    assert rig.bot.command("/set gold_lots 0").startswith("Gold lots is now: sized by risk.")
+    rig.bot.command("/set gold_lots 0.65 yes")
+    assert rig.bot.command("/set gold_lots 0").endswith("Change it?")
+    asked = rig.bot.command("/mode config")
+    assert asked == ("As in config.toml would raise:\n  Gold lots: from 0.65 to sized by risk (up to 0.66 lots today)\n"
+                     "That can lose more money than now. Change it?")
+    rig.terminal.equity = 5_000.0  # half the account, half the size by risk
+    rig.tick(new_candle=False)
+    assert rig.bot.command("/mode config").startswith("All settings are as in config.toml again.")
+    # Where it cannot be worked out, it asks: here MetaTrader has no candles to measure a stop-loss with.
+    rig.bot.command("/set gold_lots 5 yes")
+    rig.terminal.bars = lambda s, tf, n: [[rig.candle, 100, 101, 99, 100.0]]
+    asked = rig.bot.command("/set gold_lots 0")
+    assert asked == "Gold lots: from 5.00 to sized by risk.\nThat can lose more money than now. Change it?"
+    rig.terminal.tick = lambda symbol: (_ for _ in ()).throw(Mt5Error("No price"))  # or MetaTrader has no price
+    assert rig.bot.command("/set gold_lots 0").endswith("Change it?") and rig.bot.s.get("gold_lots") == 5
+    assert rig.bot.command("/set gold_lots 0 yes").startswith("Gold lots is now: sized by risk.")
+
+
+def test_a_strong_size_is_compared_as_what_it_comes_to(rig, defaults):
+    rig.terminal.bars = lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)
+    rig.terminal.equity = 5_000.0  # sized by risk, a gold trade is then 0.33 lots at most: less than is set below
+    rig.tick()
+    rig.bot.command("/set gold_lots 0.5 yes")
+    assert rig.bot.command("/set gold_lots_strong 0.05").startswith("Gold lots for a strong case is now: 0.05.")
+    asked = rig.bot.command("/set gold_lots_strong 0")  # "the same" as the usual size: ten times what it was
+    assert asked.startswith("Gold lots for a strong case: from 0.05 to the same.\nThat can lose more money")
+    assert asked.buttons[0][0] == ("Yes, change it", "~set gold_lots_strong 0 yes") and rig.bot.s.get("gold_lots_strong") == 0.05
+    assert rig.bot.command("/set gold_lots_strong 0.04").startswith("Gold lots for a strong case is now: 0.04.")
+    assert rig.bot.command("/set gold_lots_strong 0.3").endswith("Change it?")  # more than it was, if less than usual
+    rig.bot.command("/set gold_lots_strong 0 yes")
+    assert rig.bot.command("/set gold_lots_strong 0.5").startswith("Gold lots for a strong case is now: 0.50.")
+    assert rig.bot.command("/set gold_lots_strong 0.51").endswith("Change it?")
+    assert rig.bot.command("/set gold_lots_strong 0.3").startswith("Gold lots for a strong case is now: 0.30.")
+    assert rig.bot.command("/set gold_lots_strong 0").endswith("Change it?")
+    # Going back to config.toml counts both sizes as they would be then. There gold is sized by risk ...
+    rig.bot.command("/set gold_lots_strong 0.05")
+    assert rig.bot.s.changed() == {"gold_lots": 0.5, "gold_lots_strong": 0.05}
+    assert rig.bot.command("/mode config").startswith("All settings are as in config.toml again.")
+    # ... and here it has a size of its own, which the strong case would then take as well.
+    rig.bot.m = dataclasses.replace(defaults.mt5, gold_lots=0.2, gold_lots_strong=0.0)
+    rig.bot.command("/set gold_lots 0.5 yes")
+    rig.bot.command("/set gold_lots_strong 0.05")
+    assert rig.bot.s.default("gold_lots") == 0.2 and rig.bot.s.changed() == {"gold_lots": 0.5, "gold_lots_strong": 0.05}
+    asked = rig.bot.command("/mode config")
+    assert asked == ("As in config.toml would raise:\n  Gold lots for a strong case: from 0.05 to the same\n"
+                     "That can lose more money than now. Change it?")
+    rig.bot.command("/set gold_lots_strong 0.3 yes")
+    assert rig.bot.command("/mode config").startswith("All settings are as in config.toml again.")
+    rig.bot.command("/set gold_lots 0.1")
+    assert rig.bot.command("/mode config").startswith("As in config.toml would raise:\n  Gold lots: from 0.10 to 0.20\nThat")
 
 
 def test_a_message_takes_the_place_of_another():

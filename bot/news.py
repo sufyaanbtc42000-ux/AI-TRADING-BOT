@@ -6,6 +6,7 @@ Nothing here may hold up or stop trading: every fault ends in "not known"."""
 
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -21,8 +22,10 @@ EVERY = 6 * 3600  # the calendar is fetched this often
 AGAIN = 1800  # after a failure
 STALE = 3 * 86400  # an older calendar is not relied on
 HEADLINES_SECONDS = 900
-TIMEOUT = 5
+TIMEOUT = 5  # seconds without a sign of life from the site
+WHOLE = 15  # seconds for a whole page, however it comes
 LIMIT = 2_000_000  # bytes: anything bigger is not what was asked for
+YEARS = (946684800.0, 4102444800.0)  # 2000 to 2100: a date outside them is a mistake
 
 
 @dataclass(frozen=True)
@@ -46,12 +49,46 @@ def week_end(last: float) -> float:
 
 
 def get(url: str, **params) -> str:
-    """A page from the internet as text. Raises when it does not come, or is too big."""
-    reply = requests.get(url, params=params, timeout=TIMEOUT, headers={"User-Agent": "Mozilla/5.0 (feed reader)"})
-    reply.raise_for_status()
-    if len(reply.content) > LIMIT:
-        raise ValueError("too big")
-    return reply.text
+    """A page from the internet as text. Raises when it does not come, or is too big: no more
+    than the limit is ever read."""
+    with requests.get(url, params=params, timeout=TIMEOUT, stream=True,
+                      headers={"User-Agent": "Mozilla/5.0 (feed reader)"}) as reply:
+        reply.raise_for_status()
+        page = bytearray()
+        for piece in reply.iter_content(16384):
+            page += piece
+            if len(page) > LIMIT:
+                raise ValueError("too big")
+        return page.decode(reply.encoding or "utf-8", "replace")
+
+
+slow: list[threading.Thread] = []  # fetches that did not end in time and are left to themselves
+
+
+def within(seconds: float, work, *args, **params):
+    """What work() gives, or TimeoutError once it has taken this long: a site that answers a
+    byte at a time must not hold up the trading round. While two such fetches are still at
+    it, no other is begun."""
+    slow[:] = [t for t in slow if t.is_alive()]
+    if len(slow) >= 2:
+        raise TimeoutError("earlier fetches have not ended")
+    got: list[tuple] = []
+
+    def run() -> None:
+        try:
+            got.append((work(*args, **params), None))
+        except Exception as e:  # handed to the one who asked
+            got.append((None, e))
+
+    thread = threading.Thread(target=run, daemon=True, name="news")
+    thread.start()
+    thread.join(seconds)
+    if not got:
+        slow.append(thread)
+        raise TimeoutError("no answer in time")
+    if got[0][1]:
+        raise got[0][1]
+    return got[0][0]
 
 
 def read(text: str) -> list[Event]:
@@ -59,8 +96,11 @@ def read(text: str) -> list[Event]:
     events = []
     for row in json.loads(text):
         try:
-            at = datetime.fromisoformat(str(row["date"])).timestamp()
-            events.append(Event(at, str(row["title"])[:80], str(row["country"])[:8], str(row["impact"])))
+            when = datetime.fromisoformat(str(row["date"]))
+            # Without its zone a time could be any of twenty-four hours.
+            if when.tzinfo is None or not YEARS[0] < when.timestamp() < YEARS[1]:
+                continue
+            events.append(Event(when.timestamp(), str(row["title"])[:80], str(row["country"])[:8], str(row["impact"])[:16]))
         except (KeyError, TypeError, ValueError):
             continue
     return sorted(events, key=lambda e: e.at)
@@ -101,6 +141,10 @@ class News:
         now = time.time()
         return bool(self.events) and now - self.at < STALE and now < week_end(self.events[-1].at)
 
+    def covers(self, hours: float) -> bool:
+        """Whether the calendar reaches this far ahead. It lists one week."""
+        return self.known and time.time() + hours * 3600 < week_end(self.events[-1].at)
+
     def refresh(self) -> None:
         """Fetch the calendar when that is due: seldom while it is good. Never raises."""
         now = time.time()
@@ -108,7 +152,7 @@ class News:
             return
         self.tried = now
         try:
-            text = self.fetch(CALENDAR)
+            text = within(WHOLE, self.fetch, CALENDAR)
             self.events, self.at = read(text), now
             if self.path:
                 self.path.parent.mkdir(exist_ok=True)
@@ -135,7 +179,8 @@ class News:
         if kept and time.time() - kept[0] < HEADLINES_SECONDS:
             return kept[1]
         try:
-            found = titles(self.fetch(HEADLINES, q=f"{query} when:1d", hl="en-GB", gl="GB", ceid="GB:en"), most)
+            found = titles(within(WHOLE, self.fetch, HEADLINES, q=f"{query} when:1d", hl="en-GB", gl="GB",
+                                  ceid="GB:en"), most)
         except Exception as e:
             log.warning("Could not fetch headlines (%s)", type(e).__name__)
             found = []

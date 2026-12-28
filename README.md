@@ -204,7 +204,9 @@ Send these to your Telegram bot. Only the chat in `.env` is obeyed.
 
 Every trade message names the style that took it, and `/status` shows for each
 style what it holds and where it is looking for a trade. The stroke may be left
-out: `status` and `pause` work as well.
+out: `status`, `pause` and `off news` work as well. Only the exact words of a command count
+that way. A sentence that merely begins with one, such as "resume tomorrow", does nothing,
+and no trade is closed for words that do not name it.
 
 **Setups that nearly fit.** When a setup breaks exactly the kind of rule that is a
 judgement call, the bot asks you instead of skipping it: a breakout or a cross
@@ -225,14 +227,16 @@ and are still closed by their own rules. A switch takes effect within 15 seconds
 `/settings` shows these as buttons and changes them while the bot runs. A change made there
 counts over `config.toml` until you take it back ("As in config.toml"), and is dropped when
 MetaTrader is signed in to another account. Raising anything that can lose more money asks
-for a yes first.
+for a yes first, also when it is "As in config.toml" that raises it. Press the button under
+that question, or send `yes` as your next message. Going back to gold sized by risk asks too,
+when that would be a bigger trade than the size you chose.
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
 | Gold lots | Gold with a size you choose instead of a share of the account. 0.10 lots are 10 ounces: each dollar the price moves is 10 dollars | sized by risk |
 | Gold lots for a strong case | The size when the style made money in the backtest and trades with the longer trend | the same |
 | Most one trade may lose | A size that would lose more at its stop-loss is cut to fit | 5% |
-| Most all open trades may lose | No new trade beyond this | 6% |
+| Most all open trades may lose | No new trade beyond this. A trade is cut to the room that is left, and not opened when less than half of it fits | 6% |
 | Stop for the day after losing | Until 00:00 UTC | 3% |
 | Stop altogether after falling | From the account's highest value, until `/resume` | 15% |
 | Trailing stop on every trade | Instead of only where the backtest favours it. Not for `swing` | off |
@@ -279,6 +283,8 @@ it shows the last arguments about a trade. The usual reasons for a quiet bot:
 - No setup. The slower styles see a few a month, `swing` a few a year.
 - The judge holds back a style that lost money in the backtest (`/lessons`).
 - A question was not answered in time.
+- MetaTrader has too few candles of a symbol: `ema` needs 2,500 of an hour, `swing` 600 of a
+  day. The bot says so, and `/status` shows it until more have loaded.
 - On a small account, the broker's smallest gold trade (0.01 lots) risks more than the
   style's share. The bot then asks you, and beyond what one trade may lose it leaves the
   setup. `/sizes` shows this for each style. A fixed size for gold makes it trade without asking.
@@ -287,19 +293,23 @@ it shows the last arguments about a trade. The usual reasons for a quiet bot:
 
 `/outlook` reads the daily candles of gold and the coins as `swing` does: UP while the 20-day
 average is above the 50-day and the price above the 200-day, DOWN for the reverse, and since
-when. That is where the price has been heading, not a forecast. On ten years of gold and
-four years of six coins, such a call was right about half the time over the next 5 to 20
-days. What paid there was to hold on to the few trends that ran for months, and that is what
-`swing` does.
+when. That is where the price has been heading, not a forecast. For each symbol it also says
+how often such a call was right on your broker's own candles: on how many of the days that
+said UP, or DOWN, the price was further that way 21 daily candles later. A market that mostly
+rose, or mostly fell, makes one of the two look right whatever the averages said. On ten years
+of gold and four years of six coins, such a call was right about half the time over the next 5
+to 20 days. What paid there was to hold on to the few trends that ran for months, and that is
+what `swing` does.
 
 The bot fetches the week's economic calendar, the one ForexFactory publishes
 (nfs.faireconomy.media), every six hours. From 30 minutes before to 30 minutes after a
 release marked as high impact for the US dollar, such as a rate decision or inflation and
 jobs figures, it opens no trade (`news_minutes` in `config.toml`; `/off news` trades
 through). Open trades keep their stop-loss. If this week's calendar cannot be fetched, the bot
-says so and trades without it. `/news` lists what is due and adds a few headlines about gold and
-bitcoin from Google News. The headlines are for you to read. The bot does not trade on them,
-and fetching them sends nothing about you or your account.
+says so and trades without it. `/news` lists what is due in the next three days, or until the
+calendar ends with the week, and adds a few headlines about gold and bitcoin from Google News.
+The headlines are for you to read. The bot does not trade on them, and fetching them sends
+nothing about you or your account.
 
 ### The backtest and the argument about each trade
 
