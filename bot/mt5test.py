@@ -23,13 +23,13 @@ from .terminal import Costs, Mt5Error
 
 log = logging.getLogger(__name__)
 
-SECONDS = {"15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
-HIGHER = {"15m": "1h", "1h": "4h", "4h": "1d"}  # the longer candles that show each style's trend
+SECONDS = {"15m": 900, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
+HIGHER = {"15m": "1h", "1h": "4h", "4h": "1d", "1d": "1w"}  # the longer candles that show each style's trend
 HIGHER_BARS = 300
 MOVERS = "the biggest movers"  # the lessons take all coins together: the bot picks them by movement
 MOVERS_SECONDS = 4 * 3600
 LATE_ENTRY = 0.5  # no entry once the price has run this share of the stop distance already
-VERSION = 2  # of the saved lessons: raise it when their form or the styles' rules change
+VERSION = 3  # of the saved lessons: raise it when their form or the styles' rules change
 SLIPPAGE = 1.5  # what a round trip costs, in spreads
 
 
@@ -159,7 +159,7 @@ def timetable(hourly: dict[str, list[list[float]]], most: int) -> dict[int, list
 
 # On the broker's own candles ---------------------------------------------------
 
-COUNTS = {"15m": 20000, "1h": 24000, "4h": 6000, "1d": 1500}
+COUNTS = {"15m": 20000, "1h": 24000, "4h": 6000, "1d": 3000, "1w": 900}
 LEAST = 0.25  # with less than this share of the candles, a result would be luck
 PAUSE = 5.0  # seconds between looks while MetaTrader fetches history
 QUIET, LOOKS = 12, 180  # looks without anything new before that is taken as all, and looks at most
@@ -239,6 +239,7 @@ def study(bot, say=print) -> dict:
         places = {name: [name] for name in own} | ({MOVERS: coins} if coins and not style.only else {})
         for place, members in places.items():
             begin, fit = min(picks, default=math.inf) if place == MOVERS else 0, {}
+            short = ""  # the longer candles that show the trend, where it is they that are too few
             for name in members:
                 bars = candles[name, tf]
                 tested = len(bars) - max(style.bars, bisect_left(bars, [begin]))
@@ -246,9 +247,13 @@ def study(bot, say=print) -> dict:
                     fit[name] = tested
                 else:
                     missing[f"{style.name}:{name}"] = "MetaTrader gave too few candles" + hint
+                    if tested > 0 and name in costs:
+                        short = (f"MetaTrader gave {len(candles[name, longer]):,} of the {HIGHER_BARS} {longer} "
+                                 "candles that show the longer trend") + hint
             got, asked = sum(fit.values()), (COUNTS[tf] - style.bars) * len(members)
             if len(fit) * 2 < len(members) or got < asked * LEAST:
-                missing[f"{style.name}:{place}"] = f"MetaTrader gave {got:,} of {asked:,} candles" + hint
+                few = f"MetaTrader gave {got:,} of {asked:,} candles" + hint
+                missing[f"{style.name}:{place}"] = short if short and len(members) == 1 else few
                 continue
             plain, trail = [], []
             for name in fit:

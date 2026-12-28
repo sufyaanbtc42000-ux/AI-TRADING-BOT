@@ -54,7 +54,21 @@ risk_nitro = 0.02
 risk_moderate = 0.01
 risk_sniper = 0.005
 risk_ema = 0.01
+risk_swing = 0.01
+max_trade_risk = 0.05     # no single trade may lose more than this share of the account, whatever its size
 max_open_risk = 0.06      # no new trade while the open ones could lose more than this together
+# Gold with a size you choose instead of a share of the account: 0.10 is a tenth of a lot, 10 ounces.
+# The bigger size is for a strong case: a style that made money in the backtest, trading with the
+# longer trend. Both are cut to what max_trade_risk allows. 0 sizes gold like everything else.
+gold_lots = 0.0
+gold_lots_strong = 0.0    # 0 for the same size as gold_lots
+# A trailing stop on every trade (swing's apart), instead of only where the backtest says that it pays.
+trail_always = false
+# The five settings above, and daily_loss_limit and max_drawdown under [risk], can also be changed
+# from Telegram while the bot runs: /settings
+# No new trade from this many minutes before to as many after news that moves the dollar a lot
+# (rate decisions, inflation, jobs). 0 switches that off.
+news_minutes = 30
 max_spread = 0.2          # skip a trade whose spread is more than this share of its stop distance
 # After this many losses in a row on one symbol, a style leaves that symbol alone for a while.
 cooldown_losses = 3       # 0 switches this off

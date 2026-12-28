@@ -442,9 +442,11 @@ def mt5_bot(cfg: config.Config, telegram: Telegram):
     from .mt5 import Mt5Bot
     from .terminal import Terminal
 
+    from .news import News
+
     folder = config.ROOT / "data"
     folder.mkdir(exist_ok=True)
-    return Mt5Bot(cfg, Store(folder / "mt5.db", 0.0), Terminal(), telegram, mt5_study())
+    return Mt5Bot(cfg, Store(folder / "mt5.db", 0.0), Terminal(), telegram, mt5_study(), News(folder / "calendar.json"))
 
 
 def mt5_account(bot) -> str:
@@ -457,7 +459,8 @@ def mt5_account(bot) -> str:
             "MetaTrader 5 is signed in to a REAL account. Try a demo account first. To trade "
             "real money, put I_ACCEPT_LIVE_TRADING_RISK=yes in .env."
         )
-    return f"{kind} account {account.login} on {account.server}, equity {account.equity:,.2f} {account.currency}"
+    credit = f", of which {account.credit:,.2f} is the broker's credit" if account.credit > 0 else ""
+    return f"{kind} account {account.login} on {account.server}, equity {account.equity:,.2f} {account.currency}{credit}"
 
 
 def cmd_mt5(cfg: config.Config, _args) -> None:
@@ -482,7 +485,7 @@ def cmd_mt5(cfg: config.Config, _args) -> None:
                 telegram.send_once("start", f"Bot cannot start, still trying: {str(e)[:300]}")
                 telegram.flush()
                 time.sleep(30)
-        telegram.send(f"Bot started on your {signed_in}\nSend /help for the commands.")
+        telegram.send(f"Bot started on your {signed_in}\nSend /menu for buttons, or /help for every command.")
         bot.run()
     except Mt5Error as e:
         raise config.ConfigError(str(e)) from e

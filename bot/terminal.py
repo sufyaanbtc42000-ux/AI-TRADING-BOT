@@ -6,7 +6,8 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-TIMEFRAMES = {"1m": 1, "15m": 15, "1h": 16385, "4h": 16388, "1d": 16408}  # MetaTrader's own numbers for them
+# MetaTrader's own numbers for them
+TIMEFRAMES = {"1m": 1, "15m": 15, "1h": 16385, "4h": 16388, "1d": 16408, "1w": 32769}
 PARTIAL = 10010
 DONE = (10008, 10009, PARTIAL)  # placed, done, done in part
 UNCLEAR = (10012, 10031)  # timed out, no connection: the order may or may not have gone through
@@ -32,6 +33,7 @@ class Account:
     trade_allowed: bool  # the "Algo Trading" button is on and the broker allows it
     connected: bool = True  # MetaTrader has its line to the broker
     balance: float = 0.0
+    credit: float = 0.0  # a bonus from the broker: part of the equity, but not the owner's money
 
 
 @dataclass(frozen=True)
@@ -123,7 +125,7 @@ class Terminal:
             real=a.trade_mode == self.mt5.ACCOUNT_TRADE_MODE_REAL,
             hedging=a.margin_mode == self.mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
             trade_allowed=bool(t.trade_allowed and a.trade_allowed and a.trade_expert),
-            connected=bool(t.connected), balance=a.balance,
+            connected=bool(t.connected), balance=a.balance, credit=float(getattr(a, "credit", 0.0) or 0.0),
         )
 
     def symbols(self) -> list[Symbol]:

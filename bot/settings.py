@@ -1,0 +1,122 @@
+"""What the owner can change from Telegram while the bot runs. Each value starts as
+config.toml has it. A change is kept in the bot's own records and counts until it is taken
+back, or until MetaTrader is signed in to another account: what was chosen for one account
+is not carried over to the next."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Setting:
+    name: str
+    title: str
+    about: str
+    kind: str  # "lots", "share" or "switch"
+    low: float
+    high: float
+    choices: tuple[float, ...]
+    riskier: bool = True  # a higher value can lose more money
+    zero: str = ""  # what 0 means, for lots
+
+
+SETTINGS = {s.name: s for s in (
+    Setting("gold_lots", "Gold lots",
+            "Gold is then traded with this size instead of a share of the account. 0.10 lots are 10 ounces: "
+            "every dollar the price moves is 10 dollars. The size is cut whenever it would lose more than one "
+            "trade may.", "lots", 0.0, 10.0, (0.0, 0.01, 0.05, 0.10, 0.15), zero="sized by risk"),
+    Setting("gold_lots_strong", "Gold lots for a strong case",
+            "The size for gold when the case is strong: the style made money in the backtest and trades with "
+            "the longer trend. It only counts while a size for gold is set.", "lots", 0.0, 10.0,
+            (0.0, 0.10, 0.15, 0.20), zero="the same"),
+    Setting("max_trade_risk", "Most one trade may lose",
+            "No single trade may lose more than this share of the account at its stop-loss. A bigger size is "
+            "cut to fit.", "share", 0.005, 0.20, (0.02, 0.05, 0.10)),
+    Setting("max_open_risk", "Most all open trades may lose",
+            "No new trade is opened while the open ones could together lose more than this share of the account.",
+            "share", 0.01, 0.50, (0.06, 0.10, 0.15, 0.25)),
+    Setting("daily_loss_limit", "Stop for the day after losing",
+            "Once the account is down by this share since the day began (00:00 UTC), no new trade is opened "
+            "that day.", "share", 0.01, 0.50, (0.03, 0.06, 0.10)),
+    Setting("max_drawdown", "Stop altogether after falling",
+            "Once the account is this far below its highest value, no new trade is opened until you send /resume.",
+            "share", 0.05, 0.90, (0.15, 0.25, 0.40)),
+    Setting("trail_always", "Trailing stop on every trade",
+            "Once a trade is ahead by the distance of its first stop-loss, the stop moves to the entry price at "
+            "once, and from there it follows the price each time a candle finishes. Off: only where the backtest "
+            "on your broker's prices says that this pays, and then only when a candle finishes. It counts for "
+            "trades opened from now on, and not for swing, which is meant to hold a trade through pullbacks.",
+            "switch", 0.0, 1.0, (0.0, 1.0), riskier=False),
+)}
+
+# What "aggressive" means here: gold in the sizes asked for, and limits that leave room for them.
+AGGRESSIVE = {"gold_lots": 0.10, "gold_lots_strong": 0.15, "max_trade_risk": 0.05, "max_open_risk": 0.15,
+              "daily_loss_limit": 0.10, "max_drawdown": 0.30, "trail_always": 1.0}
+
+
+class Settings:
+    def __init__(self, store, sections):
+        """`sections` gives the parts of config.toml to look a setting up in, when asked."""
+        self.store, self.sections = store, sections
+
+    def default(self, name: str) -> float:
+        """What config.toml says."""
+        return float(next(getattr(part, name) for part in self.sections() if hasattr(part, name)))
+
+    def get(self, name: str) -> float:
+        kept = self.store.get(f"set:{name}")
+        try:
+            value = float(kept) if kept else None
+        except ValueError:
+            value = None
+        s = SETTINGS[name]
+        if value is None or not s.low <= value <= s.high:  # also what is not a number at all
+            return self.default(name)
+        return value
+
+    def on(self, name: str) -> bool:
+        return self.get(name) >= 0.5
+
+    def set(self, name: str, value: float) -> None:
+        """Keep a value. One equal to config.toml's is not kept at all."""
+        self.store.set(**{f"set:{name}": "" if value == self.default(name) else repr(float(value))})
+
+    def changed(self) -> dict[str, float]:
+        """What differs from config.toml."""
+        return {name: self.get(name) for name in SETTINGS if self.get(name) != self.default(name)}
+
+    def reset(self) -> dict[str, float]:
+        """Back to config.toml. Returns what was changed."""
+        before = self.changed()
+        self.store.clear("set:")
+        return before
+
+    def read(self, name: str, text: str) -> float:
+        """A value as the owner typed it: 0.1, 10%, on, off. ValueError says what is wrong."""
+        s, word = SETTINGS[name], text.strip().lower().replace(",", ".")
+        if s.kind == "switch":
+            if word in ("on", "yes", "1", "true"):
+                return 1.0
+            if word in ("off", "no", "0", "false"):
+                return 0.0
+            raise ValueError("send on or off")
+        try:
+            number = float(word.rstrip("%"))
+        except ValueError:
+            raise ValueError(f'"{text}" is not a number') from None
+        # A share may be typed as 5%, as 5 or as 0.05.
+        value = number / 100 if s.kind == "share" and (word.endswith("%") or number >= 1) else number
+        least = 0.01 if s.kind == "lots" else s.low
+        if s.kind == "lots" and value == 0:
+            return 0.0
+        if not least <= value <= s.high:
+            raise ValueError(f"it must be between {self.show(name, least)} and {self.show(name, s.high)}")
+        return value
+
+    def show(self, name: str, value: float | None = None) -> str:
+        s = SETTINGS[name]
+        value = self.get(name) if value is None else value
+        if s.kind == "switch":
+            return "on" if value >= 0.5 else "off"
+        if s.kind == "lots":
+            return f"{value:.2f}" if value else s.zero
+        return f"{value * 100:g}%"

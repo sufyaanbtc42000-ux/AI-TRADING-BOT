@@ -215,12 +215,13 @@ def test_the_trailing_stop_only_ever_comes_nearer():
 class Market:
     """Gold on a clock: candles that have finished, and a position opened during the next one."""
 
-    def __init__(self, rig, doubt="", late=5, before=None, side=1):
+    def __init__(self, rig, doubt="", late=5, before=None, side=1, style="nitro"):
         """`before` is how far the running candle had already gone when the trade was opened."""
-        self.rig, self.now = rig, 1_000 * QUARTER
-        rig.plans = {"nitro": Setup(side, 2.0, 0, doubt)}
+        self.step = mt5test.SECONDS[styles.STYLES[style].timeframe]
+        self.rig, self.now = rig, 1_000 * self.step
+        rig.plans = {style: Setup(side, 2.0, 0, doubt)}
         rig.bars = rig.terminal.bars = lambda s, tf, n: self.candles
-        self.candles = [[self.now - QUARTER, 100, 101, 99, 100.0]]
+        self.candles = [[self.now - self.step, 100, 101, 99, 100.0]]
         rig.terminal.running = before and [self.now, 100, max(before, 100), min(before, 100), 100.0]
         rig.tick()
         if doubt:
@@ -231,7 +232,7 @@ class Market:
     def finish(self, high, price, low=99):
         """One more candle finishes, with this high, and the price is there now."""
         self.candles = [*self.candles, [self.now, 100, high, low, price]]
-        self.now += QUARTER
+        self.now += self.step
         self.rig.terminal.price[GOLD] = (price, price + 0.1)
         self.rig.tick()
 
@@ -248,7 +249,8 @@ def test_the_stop_follows_only_where_the_backtest_favours_it(rig, tmp_path):
         market = Market(rig)
         market.finish(105.0, 104.0)
         assert market.position.sl == stop
-    assert "NITRO moved the stop-loss of XAUUSD.s from 98.1 to 103" in rig.said
+    assert any(s.startswith("NITRO moved the stop-loss of XAUUSD.s from 98.1 to 103. That is its entry price or "
+                            "better") for s in rig.said)
     ticket = market.position.ticket
     market.finish(110.0, 104.0)  # it already fell back below where the stop belongs
     assert rig.terminal.sent[-1] == ("close", GOLD, ticket)
@@ -405,7 +407,7 @@ def test_reports_from_the_brokers_history(rig):
     assert "Total: +35.00 USD from 3 trades" in said and f"BTCUSD +50.00, {GOLD} -15.00" in said
     assert "2024-10-04: -20.00 USD, 0 of 1 won\n2024-10-05: +55.00 USD, 2 of 2 won" in rig.bot.command("/daily")
     assert rig.bot.command("/trades").count("\n") == 3
-    assert rig.bot.command("/menu").buttons and rig.bot.command("/switches").buttons[0][0] == ("nitro: on", "off nitro")
+    assert rig.bot.command("/menu").buttons and rig.bot.command("/switches").buttons[0][0] == ("nitro: on", "~off nitro")
 
 
 def test_a_trade_can_be_closed_from_the_phone(rig):
@@ -490,6 +492,7 @@ def test_the_daily_report_comes_once_a_day(rig, monkeypatch):
     reports = [s for s in rig.said if s.startswith("Daily report")]
     assert reports == ["Daily report for 2026-12-28: 1 trade closed, 0 won, -20.00 USD.\n"
                        "Equity 9,980.00 USD (-20.00 USD since that day began)."]
+    assert reports[0].buttons == [[("Why no trade?", "why"), ("Profit", "profit"), ("Menu", "menu")]]
 
 
 def test_buttons_reach_telegram():
@@ -624,7 +627,7 @@ def history(terminal, n=None):
 
 
 def test_the_study_covers_every_style_and_is_read_back(rig, tmp_path, monkeypatch):
-    monkeypatch.setattr(mt5test, "COUNTS", {"15m": 4000, "1h": 4000, "4h": 4000, "1d": 700})
+    monkeypatch.setattr(mt5test, "COUNTS", {"15m": 4000, "1h": 4000, "4h": 4000, "1d": 700, "1w": 700})
     monkeypatch.setattr(mt5test, "setup", lambda style, window: None)
     rig.terminal.names = [GOLD, "BTCUSD", "ETHUSD"]
     history(rig.terminal)
@@ -632,7 +635,7 @@ def test_the_study_covers_every_style_and_is_read_back(rig, tmp_path, monkeypatc
     result = mt5test.study(rig.bot, lines.append)
     assert set(result["lessons"]) == {
         *(f"{style}:{place}" for style in ("nitro", "moderate", "sniper") for place in (GOLD, MOVERS)),
-        f"ema:{GOLD}", "ema:BTCUSD",
+        f"ema:{GOLD}", "ema:BTCUSD", f"swing:{GOLD}", "swing:BTCUSD",
     } and result["missing"] == {}
     assert any(line.startswith(f"nitro on {GOLD}: unknown. 0 trades") for line in lines)
     study = book(tmp_path)
@@ -643,7 +646,7 @@ def test_the_study_covers_every_style_and_is_read_back(rig, tmp_path, monkeypatc
 
 
 def test_a_short_history_is_not_judged(rig, monkeypatch):
-    monkeypatch.setattr(mt5test, "COUNTS", {"15m": 8000, "1h": 8000, "4h": 4000, "1d": 700})
+    monkeypatch.setattr(mt5test, "COUNTS", {"15m": 8000, "1h": 8000, "4h": 4000, "1d": 700, "1w": 700})
     monkeypatch.setattr(mt5test, "setup", lambda style, window: None)
     rig.terminal.names = [GOLD, "BTCUSD", "ETHUSD"]
     rig.terminal.most_bars = lambda: 5000
@@ -653,10 +656,16 @@ def test_a_short_history_is_not_judged(rig, monkeypatch):
     assert result["missing"][f"nitro:{GOLD}"].startswith("MetaTrader gave 650 of 7,350 candles. In MetaTrader, under Tools")
     assert "nitro:ETHUSD" in result["missing"] and f"nitro:{MOVERS}" in result["lessons"]  # BTC alone will do
     assert f"moderate:{GOLD}" in result["lessons"]
+    # Where it is the longer candles that are too few, that is what is said.
+    assert result["missing"][f"sniper:{GOLD}"].startswith("MetaTrader gave 0 of the 300 1d candles that show the longer trend. In MetaTrader, under")
+    history(rig.terminal, {(GOLD, "1w"): 214, ("BTCUSD", "1d"): 100})
+    result = mt5test.study(rig.bot, lambda line: None)
+    assert result["missing"][f"swing:{GOLD}"].startswith("MetaTrader gave 214 of the 300 1w candles that show the longer trend")
+    assert result["missing"]["swing:BTCUSD"].startswith("MetaTrader gave 0 of 50 candles") and f"sniper:{GOLD}" in result["lessons"]
 
 
 def test_a_study_that_changes_brokers_half_way_is_thrown_away(rig, monkeypatch):
-    monkeypatch.setattr(mt5test, "COUNTS", {"15m": 10, "1h": 10, "4h": 10, "1d": 10})
+    monkeypatch.setattr(mt5test, "COUNTS", {"15m": 10, "1h": 10, "4h": 10, "1d": 10, "1w": 10})
     history(rig.terminal)
 
     def costs(symbol):
@@ -747,7 +756,7 @@ def test_a_broken_file_of_lessons_does_not_stop_the_bot(rig, tmp_path, caplog):
     study = book(tmp_path)
     study.save(raw((f"nitro:{GOLD}", lesson(BAD))))
     assert study.load()
-    for text in ("{", '{"version": 2, "servers": {"Broker-Demo": {}}}'):
+    for text in ("{", '{"version": %d, "servers": {"Broker-Demo": {}}}' % mt5test.VERSION):
         study.path.write_text(text)
         study.stamp = 1.0
         assert not study.load() and not study.load() and study.about("Broker-Demo", "nitro", GOLD)  # keeps what it knew
