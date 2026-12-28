@@ -96,13 +96,18 @@ def view_record(candles: list[list[float]]) -> dict[int, tuple[int, int]]:
     return {side: (right, of) for side, (right, of) in record.items()}
 
 
+def needed(style: Style) -> int:
+    """How many finished candles a style needs before it can say anything."""
+    return EMA_WARMUP if style is EMA else WARMUP
+
+
 def enough(style: Style, candles) -> bool:
-    return len(candles) >= (EMA_WARMUP if style is EMA else WARMUP)
+    return len(candles) >= needed(style)
 
 
 def setup(style: Style, candles: list[list[float]]) -> Setup | None:
     """What the newest finished candle calls for, if anything."""
-    if len(candles) < (EMA_WARMUP if style is EMA else WARMUP):
+    if not enough(style, candles):
         return None
     if style is EMA:
         unit = atr(candles, 14)[-1]

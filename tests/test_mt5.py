@@ -124,6 +124,8 @@ class Rig:
         self.bot = Mt5Bot(defaults, Store(":memory:", 0.0), self.terminal, self.telegram)
         self.plans = {}  # style name -> Setup, for the newest candle
         monkeypatch.setattr(mt5_module, "setup", lambda style, _bars: self.plans.get(style.name))
+        # The single candle that this rig hands out stands for a whole history.
+        monkeypatch.setattr(mt5_module, "enough", lambda style, bars: len(bars) == 1 or styles.enough(style, bars))
         self.exits = {}
         monkeypatch.setattr(mt5_module, "leave", lambda style, _b, _side, held: self.exits.get(style.name, ""))
         self.candle = 0
@@ -170,6 +172,11 @@ def test_nitro_follows_a_breakout_in_either_direction():
     inside = flat()
     inside[-1] = [inside[-1][0], 100, 101, 100, 100.9]  # not beyond the earlier highs
     assert setup(NITRO, inside) is None
+    # Not before there are as many candles as the averages need to settle.
+    few = flat(600)
+    few[-1] = [few[-1][0], 100, 104, 100, 103.5]
+    assert setup(NITRO, few).side == 1 and setup(NITRO, few[1:]) is None
+    assert [styles.needed(s) for s in (NITRO, MODERATE, SNIPER, styles.EMA, styles.SWING)] == [600, 600, 600, 2500, 600]
 
 
 def trend(n, start, per_bar):

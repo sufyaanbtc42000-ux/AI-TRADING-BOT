@@ -15,7 +15,7 @@ from bot.mt5 import counts
 from bot.mt5test import MOVERS, Known, Study, Trade, longer_trend, record, simulate, timetable, trailed
 from bot.styles import MODERATE, NITRO, Setup
 from bot.telegram import Message, Telegram
-from bot.terminal import Answer, Closed, Costs, Mt5Error, Terminal
+from bot.terminal import Answer, Closed, Costs, Mt5Error, Position, Terminal
 
 GOOD, BAD = Record(200, 60, 40.0, 15.0, -10.0), Record(200, 60, -40.0, -15.0, -50.0)
 FEW, FLAT = Record(5, 3, 4.0, 2.0, -1.0), Record(200, 60, 2.0, 1.0, -20.0)
@@ -404,10 +404,18 @@ def test_reports_from_the_brokers_history(rig):
     ]
     said = rig.bot.command("/profit")
     assert "NITRO: +30.00 USD, 1 of 2 won, average win 50.00, average loss 20.00" in said
+    assert said.endswith("Total: +35.00 USD from 3 trades")  # and no line for open trades, as there are none
     assert "Total: +35.00 USD from 3 trades" in said and f"BTCUSD +50.00, {GOLD} -15.00" in said
     assert "2024-10-04: -20.00 USD, 0 of 1 won\n2024-10-05: +55.00 USD, 2 of 2 won" in rig.bot.command("/daily")
     assert rig.bot.command("/trades").count("\n") == 3
     assert rig.bot.command("/menu").buttons and rig.bot.command("/switches").buttons[0][0] == ("nitro: on", "~off nitro")
+    # One trade is one trade, and what is open is counted apart: the bot's own, and no other.
+    rig.terminal.past = rig.terminal.past[2:]
+    rig.terminal.open_positions += [Position(7, GOLD, 1, 0.5, 100.0, 98.0, 0.0, mt5_module.MAGIC + 1, day, 12.5),
+                                    Position(8, GOLD, 1, 0.5, 100.0, 98.0, 0.0, 0, day, 400.0)]
+    assert rig.bot.command("/profit").endswith("Total: +5.00 USD from 1 trade\nOpen now: +12.50 USD in 1 trade")
+    rig.terminal.open_positions.append(Position(9, "BTCUSD", -1, 0.5, 100.0, 102.0, 0.0, mt5_module.MAGIC + 4, day, -2.5))
+    assert rig.bot.command("/profit").endswith("Open now: +10.00 USD in 2 trades")
 
 
 def test_a_trade_can_be_closed_from_the_phone(rig):

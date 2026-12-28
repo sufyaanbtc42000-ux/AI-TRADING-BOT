@@ -228,13 +228,16 @@ and are still closed by their own rules. A switch takes effect within 15 seconds
 counts over `config.toml` until you take it back ("As in config.toml"), and is dropped when
 MetaTrader is signed in to another account. Raising anything that can lose more money asks
 for a yes first, also when it is "As in config.toml" that raises it. Press the button under
-that question, or send `yes` as your next message. Going back to gold sized by risk asks too,
-when that would be a bigger trade than the size you chose.
+that question, or send `yes` as your next message within ten minutes. A plain `yes` or `no`
+after such a question is never taken for a trade, also when it comes too late: a trade is
+answered with its own buttons, or with its number, as in `yes 3`. Going back to gold sized by
+risk asks too, when that would be a bigger trade than the size you chose, for a usual case
+or for a strong one.
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
 | Gold lots | Gold with a size you choose instead of a share of the account. 0.10 lots are 10 ounces: each dollar the price moves is 10 dollars | sized by risk |
-| Gold lots for a strong case | The size when the style made money in the backtest and trades with the longer trend | the same |
+| Gold lots for a strong case | The size when the style made money in the backtest and trades with the longer trend. Where the open trades leave no room for half of it, the trade is taken as a usual one | the same |
 | Most one trade may lose | A size that would lose more at its stop-loss is cut to fit | 5% |
 | Most all open trades may lose | No new trade beyond this. A trade is cut to the room that is left, and not opened when less than half of it fits | 6% |
 | Stop for the day after losing | Until 00:00 UTC | 3% |
@@ -284,7 +287,8 @@ it shows the last arguments about a trade. The usual reasons for a quiet bot:
 - The judge holds back a style that lost money in the backtest (`/lessons`).
 - A question was not answered in time.
 - MetaTrader has too few candles of a symbol: `ema` needs 2,500 of an hour, `swing` 600 of a
-  day. The bot says so, and `/status` shows it until more have loaded.
+  day. The bot says so where the style would otherwise trade, and `/status` shows it until
+  more have loaded.
 - On a small account, the broker's smallest gold trade (0.01 lots) risks more than the
   style's share. The bot then asks you, and beyond what one trade may lose it leaves the
   setup. `/sizes` shows this for each style. A fixed size for gold makes it trade without asking.
@@ -355,8 +359,9 @@ ends nitro's rest.
 `/menu` shows buttons for everything, and a press changes that message instead of adding a
 new one. `/profit` gives results per style, `/daily` per day and `/trades` the last ten.
 `/close` lists the open trades to close, and `/close gold`, `/close nitro` or `/close all`
-closes them at once. Under each trade message are the buttons "Close it" and "Stop to entry
-price". A daily report comes after 00:00 UTC: if it does not, the bot or the PC is not running.
+closes them at once ("all gold" is every trade on gold, and no other). Under each trade
+message are the buttons "Close it" and "Stop to entry price". A daily report comes after
+00:00 UTC: if it does not, the bot or the PC is not running.
 
 ### Keeping the MetaTrader 5 bot running
 

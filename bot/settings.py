@@ -3,6 +3,7 @@ config.toml has it. A change is kept in the bot's own records and counts until i
 back, or until MetaTrader is signed in to another account: what was chosen for one account
 is not carried over to the next."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 
@@ -57,12 +58,25 @@ class Settings:
     def __init__(self, store, sections):
         """`sections` gives the parts of config.toml to look a setting up in, when asked."""
         self.store, self.sections = store, sections
+        self.supposed: dict[str, float] = {}
+
+    @contextmanager
+    def suppose(self, values: dict[str, float]):
+        """Read the settings as if these values were set, to see what they would come to.
+        Nothing is kept."""
+        before, self.supposed = self.supposed, {**self.supposed, **values}
+        try:
+            yield
+        finally:
+            self.supposed = before
 
     def default(self, name: str) -> float:
         """What config.toml says."""
         return float(next(getattr(part, name) for part in self.sections() if hasattr(part, name)))
 
     def get(self, name: str) -> float:
+        if name in self.supposed:
+            return self.supposed[name]
         kept = self.store.get(f"set:{name}")
         try:
             value = float(kept) if kept else None
