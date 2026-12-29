@@ -496,6 +496,15 @@ def cmd_mt5(cfg: config.Config, _args) -> None:
         lock.close()
 
 
+def algo_button(account) -> str:
+    """Whether MetaTrader lets the bot trade, and if not, what to look at."""
+    if account.trade_allowed:
+        return "on"
+    if account.locked:
+        return "on, but no program may trade on this account (a read-only password, or the broker does not allow it)"
+    return "OFF - turn it on in MetaTrader 5"
+
+
 def cmd_mt5_check(cfg: config.Config, _args) -> None:
     from .terminal import Mt5Error
 
@@ -503,7 +512,7 @@ def cmd_mt5_check(cfg: config.Config, _args) -> None:
         bot = mt5_bot(cfg, Telegram.from_env("[MT5] "))
         print("Account:", mt5_account(bot))
         account = bot.terminal.account()
-        print("Algo Trading button:", "on" if account.trade_allowed else "OFF - turn it on in MetaTrader 5")
+        print("Algo Trading button:", algo_button(account))
         kind = "several positions per symbol" if account.hedging else "one position per symbol"
         print(f"Account type: {kind}" + ("" if account.hedging else " (the styles cannot overlap on a symbol)"))
         bot._find_symbols()

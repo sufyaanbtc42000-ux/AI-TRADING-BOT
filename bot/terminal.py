@@ -34,6 +34,8 @@ class Account:
     connected: bool = True  # MetaTrader has its line to the broker
     balance: float = 0.0
     credit: float = 0.0  # a bonus from the broker: part of the equity, but not the owner's money
+    locked: bool = False  # the button is on, and still no program may trade on this account
+    contest: bool = False  # neither a demo account nor real money: a competition
 
 
 @dataclass(frozen=True)
@@ -126,6 +128,8 @@ class Terminal:
             hedging=a.margin_mode == self.mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
             trade_allowed=bool(t.trade_allowed and a.trade_allowed and a.trade_expert),
             connected=bool(t.connected), balance=a.balance, credit=float(getattr(a, "credit", 0.0) or 0.0),
+            locked=bool(t.trade_allowed and not (a.trade_allowed and a.trade_expert)),
+            contest=a.trade_mode == getattr(self.mt5, "ACCOUNT_TRADE_MODE_CONTEST", 1),
         )
 
     def symbols(self) -> list[Symbol]:

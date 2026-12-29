@@ -67,13 +67,14 @@ gold_lots = 0.0
 gold_lots_strong = 0.0    # 0 for the same size as gold_lots
 # A trailing stop on every trade (swing's apart), instead of only where the backtest says that it pays.
 trail_always = false
-# On a demo account the bot starts with the "Aggressive gold" settings by itself: gold in 0.10 lots
-# (0.15 for a strong case), one trade may lose 5%, all open trades 15%, a stop for the day after 10%,
-# a halt after a 30% fall, and a trailing stop on every trade. "" starts a demo account like a real
-# one, which never gets these without your yes on Telegram.
-demo_preset = "aggressive"
 # The five settings above, and daily_loss_limit and max_drawdown under [risk], can also be changed
 # from Telegram while the bot runs: /settings
+# On a demo account the bot starts with the "Aggressive gold" settings by itself: gold in 0.10 lots
+# (0.15 for a strong case), one trade may lose 5%, all open trades 15%, a stop for the day after 10%,
+# a halt after a 30% fall, and a trailing stop on every trade. It does so once, when it first meets
+# an account, and "As in config.toml" under /settings takes it back. "" starts a demo account that
+# the bot has not met yet like a real one, which never gets these without your yes on Telegram.
+demo_preset = "aggressive"
 # No new trade from this many minutes before to as many after news that moves the dollar a lot
 # (rate decisions, inflation, jobs). 0 switches that off.
 news_minutes = 30

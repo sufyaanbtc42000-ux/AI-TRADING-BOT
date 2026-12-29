@@ -570,6 +570,64 @@ def test_the_first_daily_report_after_an_update_does_not_count_a_part_of_the_day
     assert len(report) == 1 and report[0].endswith("since that day began).")
 
 
+def test_the_daily_report_counts_a_setup_once_and_on_the_day_it_was_seen(rig, monkeypatch):
+    day = ["2026-12-28"]
+    monkeypatch.setattr(mt5_module.Mt5Bot, "_today", staticmethod(lambda: day[0]))
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.plans = {name: Setup(1, 2.0, 0, "nearly") for name in ("nitro", "moderate", "swing")}
+    rig.tick()
+    rig.plans = {}
+    assert sorted(rig.bot.questions) == [1, 2, 3] and rig.bot.ends == {"put to you as a question": 3}
+    # An answer takes the place of its question: one setup stays one.
+    assert rig.bot.command("/yes 1").startswith("Taking it:") and rig.bot.command("/no 2").startswith("Left it:")
+    assert rig.bot.ends == {"put to you as a question": 1, "taken with your yes": 1, "left at your word": 1}
+    day[0] = "2026-12-29"
+    rig.tick(new_candle=False)
+    assert rig.said[-1].endswith("\nSetups that day: left at your word (1), put to you as a question (1), "
+                                 "taken with your yes (1).")
+    # An answer on the day after is no setup of that day. /why counts it all the same.
+    assert rig.bot.command("/yes 3").startswith("Taking it:") and rig.bot.ends == {}
+    taken = {"put to you as a question": 1, "taken with your yes": 1}
+    assert [rig.bot.tally[name]["ends"] for name in ("swing", "nitro", "moderate")] == [  # questions 1, 2 and 3
+        taken, {"put to you as a question": 1, "left at your word": 1}, taken]
+    day[0] = "2026-12-30"
+    rig.tick(new_candle=False)
+    assert rig.said[-1].startswith("Daily report for 2026-12-29") and rig.said[-1].endswith(
+        "\nNo style saw a setup that day.")
+    # The only question of a day, once answered, leaves no question behind.
+    rig.terminal.open_positions.clear()
+    rig.plans = {"swing": Setup(1, 2.0, 0, "nearly")}
+    rig.tick()
+    rig.plans = {}
+    assert rig.bot.command("/no 4").startswith("Left it:") and rig.bot.ends == {"left at your word": 1}
+    day[0] = "2026-12-31"
+    rig.tick(new_candle=False)
+    assert rig.said[-1].endswith("\nSetups that day: left at your word (1).")
+
+
+@pytest.mark.parametrize("kept", ["[1]", "5", '"x"', '{"taken": "2"}', '{"taken": null}', '{"taken": 1.5}',
+                                  '{"taken": true}', "not a count"])
+def test_a_record_of_the_day_that_is_no_count_is_begun_anew(rig, monkeypatch, kept):
+    day = ["2026-12-28"]
+    monkeypatch.setattr(mt5_module.Mt5Bot, "_today", staticmethod(lambda: day[0]))
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.tick()
+    rig.bot.store.set(ends=kept, tally=json.dumps({"since": 5.0, "nitro": {"candles": 3}}))
+    bot = Mt5Bot(rig.cfg, rig.bot.store, rig.terminal, rig.telegram)
+    assert bot.ends is None and bot.tally["nitro"] == {"candles": 3}  # what /why counts can still be read
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.candle += 1
+    bot.tick()
+    assert len(rig.opened()) == 1 and bot.tally["nitro"]["ends"] == {"taken": 1}
+    rig.plans, day[0] = {}, "2026-12-29"
+    rig.candle += 1
+    bot.tick()
+    assert rig.said[-1].startswith("Daily report for 2026-12-28") and "Setups" not in rig.said[-1]
+    assert bot.ends == {} and bot.store.get("day") == "2026-12-29"
+    rig.bot.store.set(tally="[1]")  # and a count for /why that is none is begun anew as well
+    assert Mt5Bot(rig.cfg, rig.bot.store, rig.terminal, rig.telegram).tally == {}
+
+
 def test_buttons_reach_telegram():
     telegram, sent = Telegram("t", "42", "[MT5] "), []
     telegram.call = lambda method, **params: sent.append(params) or {"ok": True}

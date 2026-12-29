@@ -229,10 +229,12 @@ counts over `config.toml` until you take it back ("As in config.toml"), and is d
 MetaTrader is signed in to another account. Raising anything that can lose more money asks
 for a yes first, also when it is "As in config.toml" that raises it. Press the button under
 that question, or send `yes` as your next message within ten minutes. A plain `yes` or `no`
-after such a question is never taken for a trade, also when it comes too late: a trade is
-answered with its own buttons, or with its number, as in `yes 3`. Going back to gold sized by
-risk asks too, when that would be a bigger trade than the size you chose, for a usual case
-or for a strong one.
+is never taken for a trade while such a question is less than ten minutes old and has no
+answer, whatever else you send in between, nor as the first thing you send after it, however
+late: a trade is answered with its own buttons, or with its number, as in `yes 3`. The button
+under such a question counts for the account it was asked about, and changes nothing once
+MetaTrader is signed in to another. Going back to gold sized by risk asks too, when that
+would be a bigger trade than the size you chose, for a usual case or for a strong one.
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
@@ -258,9 +260,10 @@ finds that it made money, and loses it when one no longer does. With `/off judge
 weighed, and the size counts for every style.
 
 **A demo account starts with Aggressive gold by itself**, because no real money is at risk
-there, and says so on Telegram. "As in config.toml" under `/settings` takes it back, and
-`demo_preset = ""` in `config.toml` stops it. On a real account the bot never raises
-anything without your yes.
+there, and says so on Telegram. It does that once, when it first meets an account. "As in
+config.toml" under `/settings` takes it back, and `demo_preset = ""` in `config.toml` keeps
+the bot from doing it on an account that it has not met yet. On a real account, and on one
+in a competition, the bot never raises anything without your yes.
 
 **What a fixed size means.** A stop-loss sits about 0.4% of the price away for `nitro`, 1%
 for `moderate` and `ema`, and 2% or more for `sniper` and `swing`. As an example: with gold
@@ -300,6 +303,9 @@ it shows the last arguments about a trade. The usual reasons for a quiet bot:
 - MetaTrader has no connection to the broker. After five minutes the bot says so, and what
   to look at: the internet, a broker that is closed for the weekend, or an account that the
   broker no longer accepts, such as a demo account that has run out.
+- The "Algo Trading" button in MetaTrader is off, or it is on and still no program may trade
+  on the account: signed in with the read-only (investor) password, or not allowed by the
+  broker. `/status` says which.
 - The judge holds back a style that lost money in the backtest (`/lessons`).
 - A question was not answered in time.
 - MetaTrader has too few candles of a symbol: `ema` needs 2,500 of an hour, `swing` 600 of a
@@ -380,6 +386,8 @@ closes them at once ("all gold" is every trade on gold, and no other). Under eac
 message are the buttons "Close it" and "Stop to entry price". A daily report comes after
 00:00 UTC: if it does not, the bot or the PC is not running. It also says what became of
 that day's setups, such as "taken (1), left by the judge (2)", or that no style saw one.
+Each setup counts once, on the day it came up: one that was put to you counts under your
+answer, when you gave it that day.
 
 ### Keeping the MetaTrader 5 bot running
 

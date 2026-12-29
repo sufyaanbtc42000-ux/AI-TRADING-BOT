@@ -7,6 +7,7 @@ and which candle each style has already acted on."""
 
 import dataclasses
 import faulthandler
+import hashlib
 import json
 import logging
 import math
@@ -42,6 +43,9 @@ EXTRAS = ("ask", "judge", "trail", "news")  # switches that are not about what i
 STRONG = 3  # points in the argument about a trade from which its case counts as strong
 CONFIRM = 600  # seconds for which a typed yes still answers what the bot asked back about a setting
 OVER = (0.0, "")  # such a question that is closed: a yes or no typed after it answers nothing
+ASKED = "put to you as a question"
+OFFLINE_THEN = "MetaTrader had no connection to the broker"
+LOCKED = "no program may trade on this account"
 ROOM = "the open trades use up the risk the account may carry"
 EMPTY = "there is no money in the account"
 SHORT = "MetaTrader has too few candles"
@@ -99,8 +103,7 @@ VERBS = {*PHONE_MENU, "start", "sizes", "be", "backtest", "yes", "no", "on", "of
 # What to do about a reason that /why lists.
 HINTS = {
     "left by the judge": "The judge left what lost money in the backtest on your broker's prices: /lessons",
-    "put to you as a question": "A question lapses when it is not answered in time. /off ask stops them, "
-                                "and such setups are then left.",
+    ASKED: "A question lapses when it is not answered in time. /off ask stops them, and such setups are then left.",
     "the smallest trade the broker allows would risk too much":
         "The broker's smallest trade was too big for what one trade may lose: /sizes shows it, /settings changes it.",
     ROOM: "More room for open trades: /settings",
@@ -110,6 +113,10 @@ HINTS = {
     "big news was near": "No trade is opened around big news for the dollar: /news. To trade through it: /off news",
     "real account without your yes": "A real account needs I_ACCEPT_LIVE_TRADING_RISK=yes in .env, and a restart.",
     "MetaTrader did not let the bot trade": 'Turn on the "Algo Trading" button in MetaTrader 5.',
+    OFFLINE_THEN: "The line to the broker was down when the setup came. Short drops come back by themselves, and "
+                  "after 5 minutes without it the bot says what to look at.",
+    LOCKED: 'The "Algo Trading" button is on, and still MetaTrader lets no program trade on this account. It may be '
+            "signed in with the read-only (investor) password, or the broker may not allow it there.",
     "paused by you": "To continue: /resume",
     "maximum drawdown reached": "To continue: /resume",
     "switched off": "To switch it on again: /switches",
@@ -134,6 +141,12 @@ def percent(part: int, whole: int) -> str:
     if part in (0, whole):
         return "100%" if part else "0%"
     return f"{min(max(round(100 * part / whole), 1), 99)}%"
+
+
+def fit(info: Symbol, lots: float) -> float:
+    """A size, rounded down to what the broker's steps allow, and no more than its biggest trade."""
+    step = info.volume_step or info.volume_min
+    return round(min(math.floor(lots / step + 1e-9) * step, info.volume_max), 8)
 
 
 def stop_of(pos: Position) -> float:
@@ -183,11 +196,18 @@ class Mt5Bot:
         self.live: dict[str, tuple[int, int, float]] | None = None  # each style's own record
         self.curious = False  # the owner asked for a backtest and waits for its result
         self.pending: tuple[float, str] | None = None  # a change the bot asked back about, and until when
-        try:  # what became of each signal, for /why, and of today's setups, for the daily report
-            self.tally: dict = json.loads(store.get("tally") or "{}")
-            self.ends: dict | None = json.loads(store.get("ends") or "null")
-        except ValueError:
-            self.tally, self.ends = {}, None
+
+        def kept(key: str):
+            try:
+                return json.loads(store.get(key) or "null")
+            except ValueError:
+                return None
+
+        # What became of each signal, for /why, and of today's setups, for the daily report. A record
+        # that cannot be read is begun anew: None for the day's, which is then not reported.
+        tally, ends = kept("tally"), kept("ends")
+        self.tally: dict = tally if isinstance(tally, dict) else {}
+        self.ends: dict | None = ends if isinstance(ends, dict) and all(type(n) is int for n in ends.values()) else None
         self.tallied = False  # these two have changed since they were saved
 
     # Loop ---------------------------------------------------------------
@@ -247,12 +267,15 @@ class Mt5Bot:
         self._learn(account)  # before anything is traded, also in the first round
         self._connection(account.connected)
         if account.connected and not account.trade_allowed:
-            self.telegram.send_once(
-                "algo", 'MetaTrader 5 does not let the bot trade. Turn on the "Algo Trading" '
-                "button in its toolbar. Open trades keep their stop-loss."
-            )
+            self.telegram.send_once("locked" if account.locked else "algo", (
+                'MetaTrader 5 does not let the bot trade on this account, although its "Algo Trading" button is on. '
+                "It may be signed in with the read-only (investor) password, or the broker may not allow programs "
+                "to trade there." if account.locked else
+                'MetaTrader 5 does not let the bot trade. Turn on the "Algo Trading" button in its toolbar.'
+            ) + " Open trades keep their stop-loss.")
         elif account.connected:
             self.telegram.forget("algo")
+            self.telegram.forget("locked")
         positions = [p for p in self.terminal.positions() if self._style(p)]
         self._report_closed(positions)
         self._limits(account)
@@ -345,6 +368,7 @@ class Mt5Bot:
             # The drawdown was the other account's. A pause is the owner's and stays.
             halted = PAUSED if self.store.get("paused") or self.store.get("halted") == PAUSED else ""
             self.questions.clear()
+            self.pending = self.pending and (self.pending[0], "")  # what was asked about a setting was asked there
             self.telegram.sent_at.clear()  # what was said about the other account may be news here
             if before:
                 self.telegram.send(
@@ -367,14 +391,14 @@ class Mt5Bot:
         if self.store.get("preset") != name:
             # Once for each account. What the owner has already chosen there is left as it is.
             self.store.set(preset=name)
-            if self.m.demo_preset == "aggressive" and not account.real and not self.s.changed():
+            demo = not account.real and not account.contest
+            if self.m.demo_preset == "aggressive" and demo and not self.s.changed():
                 for setting, value in AGGRESSIVE.items():
                     self.s.set(setting, value)
                 self.telegram.send(Message(
                     "This is a demo account, so the bot starts with the Aggressive gold settings: "
-                    + ", ".join(f"{SETTINGS[n].title.lower()} {self.s.show(n)}" for n in AGGRESSIVE) + ". The sizes "
-                    "for gold count in full for the styles that made money on gold in the backtest (/lessons). The "
-                    "others trade what their share of the account gives, or the broker's smallest size. No real "
+                    + ", ".join(f"{SETTINGS[n].title.lower()} {self.s.show(n)}" for n in AGGRESSIVE)
+                    + f". {self._evidence()} No real "
                     'money is at risk here. "As in config.toml" under /settings takes all of it back. On a real '
                     "account the bot never raises anything by itself.",
                     [[("Settings", "settings"), ("What a gold trade would be now", "sizes")]],
@@ -568,18 +592,24 @@ class Mt5Bot:
         """Ask the owner back before a change that can lose more money. The button carries the
         change itself. A typed yes counts for it only while nothing else has been said since."""
         self.pending = (time.monotonic() + CONFIRM, f"/{command}")
-        return Message(text, [[(yes, f"~{command}"), ("No", "~settings")]])
+        return Message(text, [[(yes, f"~{command} {self._tag()}"), ("No", "~settings")]])
+
+    def _tag(self) -> str:
+        """A mark for the account, carried by the button under a question about a setting: a yes
+        to what was asked on one account changes nothing on another."""
+        return "@" + hashlib.blake2s((self.store.get("account") or "").encode(), digest_size=3).hexdigest()
 
     def _gone_on(self) -> bool:
         """The owner said something that is no command. A question about a setting is closed
         by it. Returns whether one was waiting for its answer, in time or not."""
-        asked, self.pending = self.pending, self.pending and OVER
+        asked, self.pending = self.pending, self.pending and (self.pending[0], "")
         return bool(asked and asked[1])
 
     def _plain(self, asked: tuple[float, str], verb: str) -> str:
-        """A yes or no without a number, as the first thing the owner sends after a question
-        about a setting. It is for that question or for nothing: never for a trade, which has
-        its own buttons and numbers. It stays so until the owner sends another command."""
+        """A yes or no without a number, after a question about a setting. It is for that
+        question or for nothing: never for a trade, which has its own buttons and numbers. It
+        stays so while that question is less than ten minutes old and has no answer, and after
+        that until the owner sends another command."""
         now = time.monotonic()
         trade = (" For a trade, press the button under its question, or send "
                  f"/{verb} and its number.") if any(q[0] > now for q in self.questions.values()) else ""
@@ -590,7 +620,7 @@ class Mt5Bot:
             reply = self.command(asked[1]) if verb == "yes" else self.panel("Nothing was changed.")
             self.pending = OVER
             return reply
-        self.pending = OVER
+        self.pending = (asked[0], "")
         if asked[1]:
             return (f"My question about that setting has lapsed after {CONFIRM // 60} minutes: nothing was changed. "
                     "To change it, start again from /settings." + trade)
@@ -602,7 +632,14 @@ class Mt5Bot:
             self._gone_on()
             return HELP
         verb, names = words[0].lower().split("@")[0], [w.lower() for w in words[1:]]
-        asked, self.pending = self.pending, None  # whatever comes now, the owner has gone on
+        # Whatever comes now, the owner has gone on: a question about a setting takes no typed yes
+        # any more. Until its ten minutes are over it is kept as closed, so that a plain yes is not
+        # taken for a trade either while the owner may still mean the setting.
+        asked = self.pending
+        self.pending = (asked[0], "") if asked and asked[0] > time.monotonic() else None
+        if verb in ("set", "mode") and names[-2:-1] == ["yes"] and names[-1].startswith("@") and (
+                names.pop() != self._tag()):
+            return self.panel("That button was under a question about another account, so nothing was changed.")
         if (verb == "set" and names[2:] == ["yes"]) or (verb == "mode" and names[1:] == ["yes"]) or (
                 verb == "settings" and asked and asked[1]):
             self.pending = OVER  # the answer to such a question: a yes or no typed on top of it is for nothing else
@@ -650,7 +687,7 @@ class Mt5Bot:
             if not self._start_study(self.account.server):
                 return "It could not be started."
             return "The backtest is running in the background. The result follows, in up to half an hour."
-        if verb in ("yes", "no"):
+        if verb in ("yes", "no") and self._fits(verb, names):
             if not names and asked:
                 return self._plain(asked, verb)
             return self.answer(names[0] if names else "", verb == "yes")
@@ -674,8 +711,19 @@ class Mt5Bot:
             if verb == "on":  # also ends a rest after losses
                 self.store.clear(*(f"cool:{n}:" for n in names if n in STYLES))
             said = f"Switched {verb}: {', '.join(dict.fromkeys(names))}\n{self.switches()}"
+            lots = self.s.get("gold_lots")
+            if "judge" in names and lots and self.study:
+                said += (f"\nYour size for gold, {lots:g} lots, now counts in full for every style, also for one "
+                         "that has not made money in the backtest. /sizes" if verb == "off" else
+                         f"\nYour size for gold, {lots:g} lots, counts in full again only for the styles that made "
+                         "money on gold in the backtest. /sizes")
             return Message(said, self.switchboard().buttons)
-        return HELP
+        if verb == "help":
+            return HELP
+        # No command after all, such as "/yes." or "/yes please": like anything else that is said, it
+        # closes a question about a setting, and a plain yes after it is for nothing.
+        self.pending = asked
+        return ("Nothing was changed.\n" if self._gone_on() else "") + HELP
 
     def switchboard(self) -> Message:
         """Every switch as a button that turns it over."""
@@ -708,7 +756,7 @@ class Mt5Bot:
         """Every setting as a button that opens it."""
         changed = self.s.changed()
         lines = [*([said] if said else []), "Settings. Press one to change it.", (
-            "Changed from here: " + ", ".join(SETTINGS[n].title.lower() for n in changed) + ". That counts until "
+            "Not as in config.toml: " + ", ".join(SETTINGS[n].title.lower() for n in changed) + ". That counts until "
             "you take it back, or MetaTrader is signed in to another account."
         ) if changed else "All are as in config.toml."]
         rows = [[(f"{s.title}: {self.s.show(s.name)}", f"~set {s.name}")] for s in SETTINGS.values()]
@@ -785,7 +833,10 @@ class Mt5Bot:
             more = self._more(back)
             if more and names[1:] != ["yes"]:
                 lines = ["As in config.toml would raise:"]
-                lines += [f"  {SETTINGS[n].title}: from {self.s.show(n)} to {self.s.show(n, back[n])}"
+                # A size for a strong case is not in use while gold is sized by risk.
+                unused = () if self.s.get("gold_lots") else ("gold_lots_strong",)
+                now = {n: self.s.show("gold_lots", 0.0) if n in unused else self.s.show(n) for n in more}
+                lines += [f"  {SETTINGS[n].title}: from {now[n]} to {self.s.show(n, back[n])}"
                           f"{self._worth(n, back[n], back)}" for n in more]
                 lines.append("That can lose more money than now. Change it?")
                 return self._confirm("\n".join(lines), "Yes, change them", "mode config yes")
@@ -798,9 +849,7 @@ class Mt5Bot:
             lines = ["Aggressive gold would set:"]
             lines += [f"  {SETTINGS[n].title}: {self.s.show(n, v)}{self._worth(n, v)}" for n, v in AGGRESSIVE.items()]
             lines.append(
-                "Gold is then traded in these sizes by the styles that made money on gold in the backtest, cut "
-                "whenever a trade could lose more than one trade may. The other styles trade what their share of "
-                "the account gives, or the broker's smallest size. "
+                f"{self._evidence()} Every trade is cut whenever it could lose more than one trade may. "
                 "Bigger sizes win and lose faster by the same factor, and in tests every style has at some time "
                 "fallen by 5 to 15 times what one trade risks. In the same tests a trailing stop gave back a third "
                 "or more of what the slower styles made on gold. /lessons shows how each did on your broker's "
@@ -822,6 +871,28 @@ class Mt5Bot:
         lesson = self._lesson(style, symbol)
         return lesson is not None and lesson.grade == "works"
 
+    def _evidence(self) -> str:
+        """Which styles a size chosen for gold counts for in full, as the switches stand."""
+        if self.study and not self.off("judge"):
+            return ("The sizes for gold count in full for the styles that made money on gold in the backtest "
+                    "(/lessons). The others trade what their share of the account gives, or the broker's smallest "
+                    "size.")
+        return ("The argument about each trade is switched off (/off judge), so the sizes for gold count in full "
+                "for every style." if self.study else
+                "No backtest is kept here, so the sizes for gold count in full for every style.")
+
+    def _asks(self, style: Style, info: Symbol, per_lot: float, account: Account, strong: bool = False,
+              proven: bool = True) -> float:
+        """The size for gold that a style asks for, before any limit cuts it: the size the owner
+        set, and for a style that is not `proven` there the smaller of that and what its share
+        of the account gives. At least the broker's smallest trade. 0 where gold is sized by risk."""
+        lots = self._gold_lots(info.name, strong)
+        if not lots:
+            return 0.0
+        if not proven:
+            lots = min(lots, account.equity * getattr(self.m, f"risk_{style.name}") / per_lot)
+        return max(fit(info, lots), info.volume_min)
+
     def _gold_lots(self, symbol: str, strong: bool = False) -> float:
         """The size the owner set for gold, or 0 for a size by risk."""
         gold = self.names.get(self.m.gold)
@@ -841,19 +912,14 @@ class Mt5Bot:
         most = account.equity * self.s.get("max_trade_risk")
         limit = min(most, room)
         bound = "the limit for all open trades leaves" if room < most else "one trade may lose at most"
-        step = info.volume_step or info.volume_min
-
-        def fit(amount: float) -> float:
-            return round(min(math.floor(amount / step + 1e-9) * step, info.volume_max), 8)
-
         if not limit > 0:
             return 0.0, "skip", ROOM if account.equity > 0 else EMPTY
         too_big = f"the smallest trade the broker allows would risk {least:,.2f} {cur}, and {bound} {limit:,.2f}"
         lots = self._gold_lots(info.name, strong)
         if lots:
-            wanted = max(fit(lots if proven else min(lots, budget / per_lot)), info.volume_min)
-            alone = min(wanted, fit(most / per_lot))  # what it would be with no other trade open
-            volume = min(alone, fit(limit / per_lot))
+            wanted = self._asks(style, info, per_lot, account, strong, proven)
+            alone = min(wanted, fit(info, most / per_lot))  # what it would be with no other trade open
+            volume = min(alone, fit(info, limit / per_lot))
             if volume < alone * 0.5:
                 return 0.0, "skip", ROOM
             if volume < info.volume_min or volume <= 0:
@@ -866,7 +932,7 @@ class Mt5Bot:
             return volume, "take", cut
         if room < min(budget, most) * 0.5:
             return 0.0, "skip", ROOM
-        volume = fit(min(budget, limit) / per_lot)
+        volume = fit(info, min(budget, limit) / per_lot)
         if volume >= info.volume_min and volume > 0:
             return volume, "take", ""
         if least > limit:
@@ -923,7 +989,8 @@ class Mt5Bot:
                 said = {"ask": f"it would ask you first: {why}", "skip": f"no trade: {why}"}.get(what) or (
                     f"{volume:g} lots, which lose {per_lot * volume:,.2f} {a.currency} "
                     f"({per_lot * volume / a.equity:.1%}) at the stop-loss" + (f" ({why})" if why else ""))
-                if volume < self._size(style, gold, per_lot, a, room)[0]:
+                if what == "take" and not proven and self._asks(style, gold, per_lot, a, proven=False) < self._asks(
+                        style, gold, per_lot, a):
                     unproven.append(style.name.upper())
                 lines.append(f"{style.name.upper()}: stop-loss about {stop:,.2f} away. " + said)
             lots, strong = self._gold_lots(gold.name), self._gold_lots(gold.name, True)
@@ -1153,7 +1220,7 @@ class Mt5Bot:
             taken = set() if a is None or a.hedging else {p.symbol for p in everything}
             stopped = "" if not a or (a.trade_allowed and a.connected) else (
                 "MetaTrader has no connection to the broker" if not a.connected else
-                'the "Algo Trading" button in MetaTrader is off')
+                LOCKED if a.locked else 'the "Algo Trading" button in MetaTrader is off')
             whys = {}
             for n in free:
                 why = stopped or ("another trade is open there" if n in taken else self._allowed(style, n))
@@ -1172,10 +1239,10 @@ class Mt5Bot:
 
     # Why, outlook and news -----------------------------------------------
 
-    def _count(self, style: Style, kind: str, what: str = "", symbol: str = "") -> None:
+    def _count(self, style: Style, kind: str, what: str = "", symbol: str = "", asked: str | None = None) -> None:
         """Kept for /why. "candles": a finished candle was read. "idle": no setup was looked for
         on it, and why. "setups": it held a setup. "ends": what became of that, which is also
-        counted for the day's report."""
+        counted for the day's report. `asked`: the day of the question that this is the answer to."""
         self.tally.setdefault("since", time.time())
         own = self.tally.setdefault(style.name, {})
         if what:
@@ -1183,7 +1250,13 @@ class Mt5Bot:
             group[what] = group.get(what, 0) + 1
             if kind == "ends":
                 own["last"] = [time.time(), symbol, what]
-                if self.ends is not None:
+                # The day's report counts each setup once, on the day it was seen: an answer takes
+                # the place of its question there, and one that comes on a later day is no setup of that day.
+                if self.ends is not None and asked in (None, self.store.get("day")):
+                    if asked and self.ends.get(ASKED, 0) > 1:
+                        self.ends[ASKED] -= 1
+                    elif asked:
+                        self.ends.pop(ASKED, None)
                     self.ends[what] = self.ends.get(what, 0) + 1
         else:
             own[kind] = own.get(kind, 0) + 1
@@ -1609,8 +1682,10 @@ class Mt5Bot:
         symbol = info.name
         if plan.doubt and self.off("ask"):
             return "it nearly fitted, and asking is switched off"
-        if not (account.trade_allowed and account.connected):
-            return "MetaTrader did not let the bot trade"
+        if not account.connected:
+            return OFFLINE_THEN
+        if not account.trade_allowed:
+            return LOCKED if account.locked else "MetaTrader did not let the bot trade"
         everything = self.terminal.positions()  # with what this round has opened
         if not account.hedging and any(p.symbol == symbol for p in everything):
             log.info("%s %s: skipped, this account holds one position per symbol", style.name, symbol)
@@ -1633,7 +1708,7 @@ class Mt5Bot:
                 plan = dataclasses.replace(plan, doubt=f"{plan.doubt} and {doubt}" if plan.doubt else doubt)
         self.sent = False
         why = self._enter(style, info, plan, bar[4], ours, account, bar[0], note=note, strong=strong, proven=proven)
-        return why.split(":")[0] or ("taken" if self.sent else "put to you as a question")
+        return why.split(":")[0] or ("taken" if self.sent else ASKED)
 
     def _fillings(self, info: Symbol) -> list[int]:
         first = [f for f, bit in ((0, 1), (1, 2)) if info.filling & bit]
@@ -1714,9 +1789,12 @@ class Mt5Bot:
         way = "BUY" if plan.side > 0 else "SELL SHORT"
         risk, words = per_lot * volume, list(doubts.values())
         plain = ""  # said with a question and with a trade: why it is less than the size the owner chose for gold
-        if not proven and volume < self._size(style, info, per_lot, account, room)[0]:
-            plain = (f"\nSmaller than your {self._gold_lots(symbol):g} lots: the backtest has not shown that {who} "
-                     f"makes money on {symbol}. /lessons")
+        if not proven and self._asks(style, info, per_lot, account, proven=False) < self._asks(
+                style, info, per_lot, account):
+            # With a yes, the size is the question's: the backtest may have found more since.
+            plain = (f"\nSmaller than your {self._gold_lots(symbol):g} lots"
+                     + (", as the question said: the backtest had not shown" if confirmed else
+                        ": the backtest has not shown") + f" that {who} makes money on {symbol}. /lessons")
         if confirmed:
             # The yes covers what the question said, not what has gone wrong since.
             new = [text for kind, text in doubts.items() if kind not in agreed[0]]
@@ -1735,6 +1813,7 @@ class Mt5Bot:
             self.questions[self.asked] = (
                 time.monotonic() + patience, style, info, plan, close, bar,
                 f"{account.login}@{account.server}", (frozenset(doubts), risk), strong, proven,
+                self.store.get("day"),
             )
             target = f", target {tp:g}" if tp else ""
             lapse = f"{patience // 3600} hours" if patience >= 7200 else f"{patience // 60} minutes"
@@ -1799,11 +1878,11 @@ class Mt5Bot:
                 return (f"Which one? Questions {', '.join(map(str, self.questions))} are open. Press the button "
                         f"under the question, or send /{'yes' if yes else 'no'} and its number.")
             return "There is no open question with that number. It may have lapsed."
-        _until, style, info, plan, close, bar, asked_on, agreed, strong, proven = question
+        _until, style, info, plan, close, bar, asked_on, agreed, strong, proven, day = question
         tag = f"{style.name} {info.name}"
         if not yes:
             del self.questions[int(number)]
-            self._count(style, "ends", "left at your word", info.name)
+            self._count(style, "ends", "left at your word", info.name, day)
             return f"Left it: {tag}."
         try:
             account, everything = self.terminal.account(), self.terminal.positions()
@@ -1837,7 +1916,7 @@ class Mt5Bot:
         if why and not self.sent:
             return f"Not taken ({tag}): {why}. You can send /yes {number} again until it lapses."
         if not why:
-            self._count(style, "ends", "taken with your yes", info.name)
+            self._count(style, "ends", "taken with your yes", info.name, day)
         return f"Not taken ({tag}): {why}." if why else f"Taking it: {tag}."
 
     def _close(self, pos: Position, info: Symbol | None, why: str, again: bool = True) -> str:
