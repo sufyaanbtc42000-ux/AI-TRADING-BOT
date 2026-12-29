@@ -24,7 +24,10 @@ SETTINGS = {s.name: s for s in (
     Setting("gold_lots", "Gold lots",
             "Gold is then traded with this size instead of a share of the account. 0.10 lots are 10 ounces: "
             "every dollar the price moves is 10 dollars. The size is cut whenever it would lose more than one "
-            "trade may.", "lots", 0.0, 10.0, (0.0, 0.01, 0.05, 0.10, 0.15), zero="sized by risk"),
+            "trade may. It counts in full for a style where the backtest on your broker's prices shows that the "
+            "style made money on gold. The others trade what their share of the account gives, or the broker's "
+            "smallest size, and never more than this.", "lots", 0.0, 10.0, (0.0, 0.01, 0.05, 0.10, 0.15),
+            zero="sized by risk"),
     Setting("gold_lots_strong", "Gold lots for a strong case",
             "The size for gold when the case is strong: the style made money in the backtest and trades with "
             "the longer trend. It only counts while a size for gold is set.", "lots", 0.0, 10.0,

@@ -11,7 +11,7 @@ from test_mt5 import GOLD, FakeTerminal, Rig  # noqa: F401
 from bot import __main__ as cli
 from bot import mt5 as mt5_module, mt5test, styles
 from bot.judge import Lesson, Record, debate
-from bot.mt5 import counts
+from bot.mt5 import Mt5Bot, counts
 from bot.mt5test import MOVERS, Known, Study, Trade, longer_trend, record, simulate, timetable, trailed
 from bot.styles import MODERATE, NITRO, Setup
 from bot.telegram import Message, Telegram
@@ -499,8 +499,75 @@ def test_the_daily_report_comes_once_a_day(rig, monkeypatch):
     rig.tick()
     reports = [s for s in rig.said if s.startswith("Daily report")]
     assert reports == ["Daily report for 2026-12-28: 1 trade closed, 0 won, -20.00 USD.\n"
-                       "Equity 9,980.00 USD (-20.00 USD since that day began)."]
+                       "Equity 9,980.00 USD (-20.00 USD since that day began).\nSetups that day: taken (1)."]
     assert reports[0].buttons == [[("Why no trade?", "why"), ("Profit", "profit"), ("Menu", "menu")]]
+    # The next day's report counts that day alone, and says so when nothing came up.
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly"), "moderate": Setup(1, 2.0, 0)}
+    rig.bot.store.set(**{"off:ask": "1"})
+    rig.tick()
+    rig.tick()
+    rig.plans = {}
+    day[0] = "2026-12-30"
+    rig.tick()
+    assert rig.said[-1].endswith("\nSetups that day: it nearly fitted, and asking is switched off (2), taken (1).")
+    day[0] = "2026-12-31"
+    rig.tick()
+    assert rig.said[-1].endswith("since that day began).\nNo style saw a setup that day.")
+    # Counting afresh for /why leaves the day's count as it is, and so does a restart.
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly")}
+    rig.tick()
+    rig.bot.command("/why new")
+    rig.tick()
+    again = Mt5Bot(rig.cfg, rig.bot.store, rig.terminal, rig.telegram)
+    rig.candle += 1
+    again.tick()
+    rig.plans = {}
+    day[0] = "2027-01-01"
+    again.tick()
+    assert rig.said[-1].endswith("\nSetups that day: it nearly fitted, and asking is switched off (3).")
+    # A bot that is stopped in the very round in which a day begins has begun that day's count all the same.
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly")}
+    rig.candle += 1
+    again.tick()
+    day[0] = "2027-01-02"
+    again._limits(rig.terminal.account())
+    assert rig.said[-1].endswith("\nSetups that day: it nearly fitted, and asking is switched off (1).")
+    third = Mt5Bot(rig.cfg, rig.bot.store, rig.terminal, rig.telegram)
+    rig.plans = {}
+    day[0] = "2027-01-03"
+    third.tick()
+    assert [s for s in rig.said if s.startswith("Daily report for 2027-01-02")][0].endswith(
+        "\nNo style saw a setup that day.")
+
+
+def test_the_first_daily_report_after_an_update_does_not_count_a_part_of_the_day(rig, monkeypatch):
+    day = ["2026-12-28"]
+    monkeypatch.setattr(mt5_module.Mt5Bot, "_today", staticmethod(lambda: day[0]))
+    rig.bot.store.set(**{"off:crypto": "1", "off:ask": "1"})
+    rig.tick()
+    rig.bot.store.set(ends="")  # as a version before this one left it: nothing was counted that day
+    bot = Mt5Bot(rig.cfg, rig.bot.store, rig.terminal, rig.telegram)
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly")}
+    rig.candle += 1
+    bot.tick()
+    day[0] = "2026-12-29"
+    rig.candle += 1
+    bot.tick()
+    assert rig.said[-1].endswith("since that day began).") and "Setups" not in rig.said[-1]
+    rig.candle += 1
+    bot.tick()
+    day[0] = "2026-12-30"
+    rig.candle += 1
+    bot.tick()
+    # The two candles of the 29th, and not the one of the day before as well.
+    assert rig.said[-1].endswith("\nSetups that day: it nearly fitted, and asking is switched off (2).")
+    rig.bot.store.set(ends="not a count")  # a record that cannot be read counts as none
+    bot = Mt5Bot(rig.cfg, rig.bot.store, rig.terminal, rig.telegram)
+    day[0] = "2026-12-31"
+    rig.candle += 1
+    bot.tick()
+    report = [s for s in rig.said if s.startswith("Daily report for 2026-12-30")]
+    assert len(report) == 1 and report[0].endswith("since that day began).")
 
 
 def test_buttons_reach_telegram():

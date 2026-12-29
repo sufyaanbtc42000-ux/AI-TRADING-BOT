@@ -10,7 +10,7 @@ import types
 from datetime import datetime
 
 import pytest
-from test_judge import BAD, BETTER, GOOD, Market, lesson, teach
+from test_judge import BAD, BETTER, FEW, FLAT, GOOD, Market, lesson, teach
 from test_mt5 import CHAT, GOLD, FakeTerminal, Rig, trend
 
 from bot import config, mt5 as mt5_module, mt5test, news as news_module, styles
@@ -74,7 +74,7 @@ def test_a_setting_is_read_as_the_owner_types_it(rig):
     assert s.show("max_trade_risk", 0.025) == "2.5%" and [s.show("trail_always", v) for v in (0, 1)] == ["off", "on"]
 
 
-def test_settings_start_as_config_has_them_and_go_back_to_it(rig, defaults):
+def test_settings_start_as_config_has_them_and_go_back_to_it(rig):
     s = rig.bot.s
     assert s.get("max_open_risk") == 0.06 and s.get("daily_loss_limit") == 0.03 and s.changed() == {}
     assert s.get("max_trade_risk") == 0.05 and s.get("gold_lots") == 0 and not s.on("trail_always")
@@ -87,7 +87,7 @@ def test_settings_start_as_config_has_them_and_go_back_to_it(rig, defaults):
     rig.bot.store.set(**{"set:max_trade_risk": "a lot", "set:max_drawdown": "7"})  # nothing a setting can be
     assert s.get("max_trade_risk") == 0.05 and s.get("max_drawdown") == 0.15
     # config.toml is looked up when asked, so that it counts as soon as the bot has it.
-    rig.bot.m = dataclasses.replace(defaults.mt5, max_trade_risk=0.02, gold_lots=0.3, trail_always=True)
+    rig.bot.m = dataclasses.replace(rig.cfg.mt5, max_trade_risk=0.02, gold_lots=0.3, trail_always=True)
     rig.bot.store.set(**{"set:trail_always": ""})
     assert s.get("max_trade_risk") == 0.02 and s.get("gold_lots") == 0.1 and s.on("trail_always")
     assert s.reset() == {"gold_lots": 0.1} and s.changed() == {} and s.get("gold_lots") == 0.3
@@ -101,10 +101,15 @@ def test_new_settings_in_config_are_checked(tmp_path):
 
     assert load("gold_lots = 0.1\ntrail_always = true").trail_always is True
     assert load("gold_lots = 0.1").gold_lots == 0.1 and load("").news_minutes == 30 and load("").risk_swing == 0.01
+    # The fast style has lost money in every test, so it no longer has the biggest share.
+    assert load("").risk_nitro == 0.01 and load("risk_nitro = 0.02").risk_nitro == 0.02
+    assert load("").demo_preset == "aggressive" and load('demo_preset = ""').demo_preset == ""
     for text, wrong in (("trail_always = 1", "trail_always must be true or false"), ("gold_lots = 11", "gold_lots"),
                         ("gold_lots_strong = -1", "gold_lots"), ("max_trade_risk = 0.3", "max_trade_risk"),
                         ("max_trade_risk = 0", "max_trade_risk"), ("news_minutes = 500", "news_minutes"),
-                        ("news_minutes = 1.5", "news_minutes must be a whole number"), ("risk_swing = 0.2", "each risk")):
+                        ("news_minutes = 1.5", "news_minutes must be a whole number"),
+                        ("risk_swing = 0.2", "each risk"), ('demo_preset = "wild"', "demo_preset must be"),
+                        ("demo_preset = true", "demo_preset must be text")):
         with pytest.raises(config.ConfigError, match=wrong):
             load(text)
 
@@ -135,8 +140,8 @@ def test_settings_are_changed_with_buttons_and_a_yes_where_more_can_be_lost(rig)
     refused = rig.bot.command("/set max_trade_risk 50%")
     assert refused.startswith("Most one trade may lose was not changed: it must be between 0.5% and 20%.")
     assert rig.bot.s.get("max_trade_risk") == 0.02 and rig.bot.command("/set").startswith("Settings. Press one")
-    assert "Set from Telegram: most one trade may lose 2%, trailing stop on every trade on" in rig.bot.status()
-    assert "Set from Telegram" not in rig.bot.status(switches=False)
+    assert "Changed settings: most one trade may lose 2%, trailing stop on every trade on" in rig.bot.status()
+    assert "Changed settings" not in rig.bot.status(switches=False)
 
 
 def test_aggressive_gold_is_shown_first_and_switched_on_with_a_yes(rig):
@@ -300,6 +305,196 @@ def test_a_strong_case_takes_the_bigger_size(rig, tmp_path):
     rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
     rig.tick()
     assert [s[3] for s in rig.opened()][-1] == 1.0 and "bigger size" not in took(rig)[-1]
+
+
+def test_the_size_chosen_for_gold_is_in_full_for_the_styles_that_made_money_there(rig, tmp_path):
+    teach(rig, tmp_path, nitro=lesson(FLAT), moderate=lesson(GOOD), ema=lesson(FEW))
+    upwards(rig)
+    for name, value in (("gold_lots", 2.0), ("gold_lots_strong", 2.4), ("max_open_risk", 0.15)):
+        rig.bot.s.set(name, value)
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0), "moderate": Setup(1, 2.0, 0), "ema": Setup(1, 2.0, 0)}
+    rig.tick()
+    # Nitro showed no clear profit and ema had too few trades to tell: both trade what their share gives.
+    # Moderate made money and trades with the longer trend, which is a strong case.
+    assert [(s[6] - MAGIC, s[3]) for s in rig.opened()] == [(4, 0.5), (1, 1.0), (2, 2.4)]
+    ema, nitro, moderate = took(rig)
+    assert ("risk about 200.00 USD (2.0% of the account)\nSmaller than your 2 lots: the backtest has not shown that "
+            f"NITRO makes money on {GOLD}. /lessons\nBull: goes with the longer trend\n") in nitro
+    assert "Smaller than your 2 lots: the backtest has not shown that EMA makes" in ema
+    assert "Smaller than" not in moderate and "The case is strong, so it asked for the bigger size." in moderate
+    # A style that was never tested is asked about, at its share as well, and the question says why.
+    rig.terminal.open_positions.clear()
+    rig.plans = {"sniper": Setup(1, 2.0, 6.0)}
+    rig.tick()
+    assert "SNIPER asks: BUY 0.25 " in rig.said[-1] and (
+        "risk about 50.00 USD (0.5% of the account)\nSmaller than your 2 lots: the backtest has not shown that "
+        f"SNIPER makes money on {GOLD}. /lessons\nBear: not tested on {GOLD}") in rig.said[-1]
+    # Without the argument about each trade nothing is weighed, and the size is for every style.
+    rig.bot.store.set(**{"off:judge": "1"})
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert [s[3] for s in rig.opened()][-1] == 2.0 and "Smaller than" not in took(rig)[-1]
+    # And where no size was chosen there is nothing to say about it.
+    rig.bot.store.set(**{"off:judge": ""})
+    rig.bot.s.set("gold_lots", 0.0)
+    rig.terminal.open_positions.clear()
+    rig.tick()
+    assert [s[3] for s in rig.opened()][-1] == 1.0 and "Smaller than" not in took(rig)[-1]
+
+
+def test_no_style_trades_more_gold_than_the_size_chosen(rig, tmp_path):
+    teach(rig, tmp_path, nitro=lesson(FLAT))
+    upwards(rig)
+    rig.bot.s.set("gold_lots", 0.1)
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    # Its share of this account would be a whole lot. The size that was chosen is the most for every style.
+    assert [s[3] for s in rig.opened()] == [0.1] and "Smaller than" not in took(rig)[-1]
+    assert "Smaller than" not in rig.bot.command("/sizes")
+
+
+def test_a_style_that_has_not_made_money_takes_the_smallest_trade_without_asking(rig, tmp_path):
+    rig.terminal.volume_min = 1.5  # nitro's share of this account is 1 lot
+    teach(rig, tmp_path, nitro=lesson(FLAT))
+    upwards(rig)
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert rig.opened() == [] and "NITRO asks: BUY 1.5 " in rig.said[-1] and (
+        "It asks because the smallest trade the broker allows risks 300.00 USD, more than the 200.00 this style may."
+    ) in rig.said[-1]
+    # With a size chosen for gold that is bigger than this, there is nothing to ask.
+    rig.bot.s.set("gold_lots", 2.0)
+    rig.tick()
+    assert [s[3] for s in rig.opened()] == [1.5]
+    assert ("risk about 300.00 USD (3.0% of the account)\nSmaller than your 2 lots: the backtest has not shown that "
+            f"NITRO makes money on {GOLD}. /lessons") in took(rig)[-1]
+    # A size chosen below the smallest trade is the owner's to say, as it is for every style.
+    rig.terminal.open_positions.clear()
+    rig.bot.s.set("gold_lots", 1.0)
+    rig.tick()
+    assert len(rig.opened()) == 1 and "NITRO asks: BUY 1.5 " in rig.said[-1] and (
+        "It asks because the smallest trade the broker allows is 1.5 lots, more than the 1 you set.") in rig.said[-1]
+    # And beyond what one trade may lose it is left.
+    rig.bot.s.set("gold_lots", 2.0)
+    rig.bot.s.set("max_trade_risk", 0.02)
+    rig.tick()
+    assert len(rig.opened()) == 1 and "NITRO skipped a signal" in rig.said[-1] and (
+        "the smallest trade the broker allows would risk 300.00 USD, and one trade may lose at most 200.00"
+    ) in rig.said[-1]
+
+
+def test_a_yes_takes_the_size_that_the_evidence_gave_when_it_was_asked(rig, tmp_path):
+    teach(rig, tmp_path, nitro=lesson(FLAT))
+    upwards(rig)
+    rig.bot.s.set("gold_lots", 2.0)
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0, "nearly")}
+    rig.tick()
+    assert "NITRO asks: BUY 1 " in rig.said[-1]
+    assert "risk about 200.00 USD (2.0% of the account)\nSmaller than your 2 lots" in rig.said[-1]
+    teach(rig, tmp_path, nitro=lesson(GOOD))  # a new backtest says that it made money: the question stays as it was put
+    assert rig.bot.command("/yes 1") == f"Taking it: nitro {GOLD}."
+    assert [s[3] for s in rig.opened()] == [1.0] and "Smaller than your 2 lots" in took(rig)[-1]
+    rig.terminal.open_positions.clear()
+    rig.tick()
+    assert "NITRO asks: BUY 2 " in rig.said[-1] and "risk about 400.00 USD (4.0% of the account)\nBull" in rig.said[-1]
+    teach(rig, tmp_path, nitro=lesson(FLAT))
+    assert rig.bot.command("/yes 2") == f"Taking it: nitro {GOLD}."
+    assert [s[3] for s in rig.opened()] == [1.0, 2.0] and "Smaller than" not in took(rig)[-1]
+
+
+def test_sizes_names_the_styles_that_trade_less_than_the_size_chosen(rig, tmp_path):
+    rig.terminal.bars = lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)  # candles of 2.0 from high to low
+    teach(rig, tmp_path, nitro=lesson(FLAT), moderate=lesson(GOOD), sniper=lesson(GOOD), ema=lesson(BAD))
+    rig.tick()
+    assert "Smaller than" not in rig.bot.command("/sizes")  # no size was chosen
+    rig.bot.s.set("gold_lots", 2.0)
+    rig.bot.s.set("gold_lots_strong", 3.0)
+    said = rig.bot.command("/sizes")
+    assert "NITRO: stop-loss about 3.00 away. 0.66 lots, which lose 198.00 USD (2.0%) at the stop-loss\n" in said
+    assert ("MODERATE: stop-loss about 5.00 away. 1 lots, which lose 500.00 USD (5.0%) at the stop-loss (2 lots would "
+            "risk 1,000.00 USD, and one trade may lose at most 500.00, so it is 1)") in said
+    assert said.endswith(
+        "\nA strong case asks for 3 lots, cut in the same way, and is taken as a usual one where the room is too "
+        "small for that.\nSmaller than your 2 lots: NITRO, EMA, SWING. Your size counts in full for a style once the "
+        "backtest shows that it made money on gold (/lessons). Until then it trades what its share of the account "
+        "gives, or the broker's smallest size.")
+    teach(rig, tmp_path, **{name: lesson(GOOD) for name in styles.STYLES})
+    said = rig.bot.command("/sizes")
+    assert "Smaller than" not in said and "NITRO: stop-loss about 3.00 away. 1.66 lots" in said
+    teach(rig, tmp_path, **{name: lesson(BAD) for name in styles.STYLES})
+    rig.bot.store.set(**{"off:judge": "1"})
+    said = rig.bot.command("/sizes")
+    assert "Smaller than" not in said and "NITRO: stop-loss about 3.00 away. 1.66 lots" in said
+
+
+def test_going_back_to_risk_asks_where_a_trade_would_be_bigger_whatever_the_backtest_says(rig, tmp_path):
+    rig.terminal.bars = lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)
+    unproven = {name: lesson(FLAT) for name in styles.STYLES}
+    teach(rig, tmp_path, **unproven)
+    rig.tick()
+    rig.bot.s.set("gold_lots", 0.01)
+    # The size that was chosen is the most for every style, so that a size by risk is a bigger trade here.
+    assert rig.bot.command("/set gold_lots 0") == ("Gold lots: from 0.01 to sized by risk (up to 0.66 lots today).\n"
+                                                   "That can lose more money than now. Change it?")
+    # Where every style trades its share as it is, nothing gets bigger.
+    rig.bot.s.set("gold_lots", 5.0)
+    assert rig.bot.command("/set gold_lots 0").startswith("Gold lots is now: sized by risk.")
+    # A size is asked about whoever trades it in full today: tomorrow's backtest may give it to a style.
+    assert rig.bot.command("/set gold_lots 0.5") == ("Gold lots: from sized by risk to 0.50.\n"
+                                                     "That can lose more money than now. Change it?")
+
+
+def test_a_demo_account_starts_with_aggressive_gold_and_a_real_one_never(defaults, monkeypatch):
+    def told(rig):
+        return [s for s in rig.said if "starts with the Aggressive gold settings" in s]
+
+    rig = Rig(defaults, monkeypatch, shipped=True)
+    rig.terminal.bars = lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)
+    rig.tick()
+    # All of them but the most that one trade may lose, which is 5% as it is.
+    assert rig.bot.s.changed() == {n: v for n, v in AGGRESSIVE.items() if n != "max_trade_risk"}
+    assert len(told(rig)) == 1 and told(rig)[0].startswith(
+        "This is a demo account, so the bot starts with the Aggressive gold settings: gold lots 0.10, gold lots for "
+        "a strong case 0.15, most one trade may lose 5%, most all open trades may lose 15%, stop for the day after "
+        "losing 10%, stop altogether after falling 30%, trailing stop on every trade on. The sizes for gold count "
+        "in full for the styles that made money on gold in the backtest (/lessons). The others trade what their "
+        "share of the account gives, or the broker's smallest size. No real money is at risk here.")
+    assert told(rig)[0].buttons == [[("Settings", "settings"), ("What a gold trade would be now", "sizes")]]
+    rig.tick()
+    assert len(told(rig)) == 1
+    # Taken back, it stays taken back, also after the bot is started again.
+    assert rig.bot.command("/mode config").endswith("Change it?")  # on this account sizing by risk is the bigger trade
+    assert rig.bot.command("/mode config yes").startswith("All settings are as in config.toml again.")
+    rig.tick()
+    again = Mt5Bot(rig.cfg, rig.bot.store, rig.terminal, rig.telegram)
+    again.tick()
+    assert again.s.changed() == {} and len(told(rig)) == 1
+    # Another demo account begins the same way.
+    rig.terminal.login = 8
+    again.tick()
+    assert again.s.get("gold_lots") == 0.1 and again.s.on("trail_always") and len(told(rig)) == 2
+    # A real one begins as config.toml has it, and is told that the other account's settings are gone.
+    rig.terminal.login, rig.terminal.real = 9, True
+    again.tick()
+    assert again.s.changed() == {} and len(told(rig)) == 2
+    assert any("changed for the other account are back to those in config.toml: gold lots, " in s for s in rig.said)
+    # Back on the first demo account, which once took it back: it is a new start there.
+    rig.terminal.login, rig.terminal.real = 7, False
+    again.tick()
+    assert again.s.get("gold_lots") == 0.1 and len(told(rig)) == 3
+
+
+def test_a_demo_account_keeps_what_its_owner_chose_before(defaults, monkeypatch):
+    rig = Rig(defaults, monkeypatch, shipped=True)
+    rig.bot.s.set("max_open_risk", 0.1)  # from a version before this one
+    rig.tick()
+    rig.tick()
+    assert rig.bot.s.changed() == {"max_open_risk": 0.1} and not any("Aggressive gold" in s for s in rig.said)
+    # Nor is anything set where config.toml says to start a demo account like a real one.
+    without = dataclasses.replace(defaults, mt5=dataclasses.replace(defaults.mt5, demo_preset=""))
+    plain = Rig(without, monkeypatch, shipped=True)
+    plain.tick()
+    assert plain.bot.s.changed() == {} and not any("Aggressive gold" in s for s in plain.said)
 
 
 def test_a_case_is_not_strong_while_the_styles_own_trades_lose(rig, tmp_path):
@@ -1333,17 +1528,17 @@ def test_no_trade_is_opened_around_big_news(rig):
     assert "No new trades around big news for the dollar: not in use" in rig.bot.status()
 
 
-def test_news_further_away_or_of_another_kind_does_not_stop_a_trade(rig, defaults):
+def test_news_further_away_or_of_another_kind_does_not_stop_a_trade(rig):
     rig.bot.news = News(fetch=lambda url, **params: calendar(
         (45, "CPI m/m", "USD", "High"), (5, "PMI", "USD", "Medium"), (5, "ECB Rate", "EUR", "High")))
     rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
     rig.tick()
     assert len(rig.opened()) == 1
     rig.terminal.open_positions.clear()
-    rig.bot.m = dataclasses.replace(defaults.mt5, news_minutes=60)
+    rig.bot.m = dataclasses.replace(rig.cfg.mt5, news_minutes=60)
     rig.tick()
     assert len(rig.opened()) == 1
-    rig.bot.m = dataclasses.replace(defaults.mt5, news_minutes=0)  # switched off in config.toml: not even fetched
+    rig.bot.m = dataclasses.replace(rig.cfg.mt5, news_minutes=0)  # switched off in config.toml: not even fetched
     rig.bot.news = News(fetch=lambda url, **params: 1 / 0)
     rig.tick()
     assert len(rig.opened()) == 2 and rig.bot.news.tried == 0.0
@@ -1766,7 +1961,7 @@ def test_going_back_to_config_counts_gold_with_the_limits_that_will_hold(rig):
     assert "NITRO: stop-loss about 3.00 away. 0.66 lots, which lose 198.00 USD" in rig.bot.command("/sizes")
 
 
-def test_a_strong_size_is_compared_as_what_it_comes_to(rig, defaults):
+def test_a_strong_size_is_compared_as_what_it_comes_to(rig):
     rig.terminal.bars = lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)
     rig.terminal.equity = 5_000.0  # sized by risk, a gold trade is then 0.33 lots at most: less than is set below
     rig.tick()
@@ -1804,7 +1999,7 @@ def test_a_strong_size_is_compared_as_what_it_comes_to(rig, defaults):
     assert rig.bot.command("/set gold_lots 0.6") == ("Gold lots: from sized by risk to 0.60.\n"
                                                      "That can lose more money than now. Change it?")
     # The same when config.toml has such a size and none for gold, and going back to it brings the size back.
-    rig.bot.m = dataclasses.replace(defaults.mt5, gold_lots_strong=0.6)
+    rig.bot.m = dataclasses.replace(rig.cfg.mt5, gold_lots_strong=0.6)
     assert rig.bot.command("/set gold_lots_strong").startswith("Gold lots for a strong case: 0.60\n")
     assert rig.bot.command("/set gold_lots_strong 0").startswith("Gold lots for a strong case is now: the same.")
     assert rig.bot.command("/set gold_lots_strong").startswith(
@@ -1812,7 +2007,7 @@ def test_a_strong_size_is_compared_as_what_it_comes_to(rig, defaults):
     assert rig.bot.s.changed() == {"gold_lots_strong": 0.0}
     assert rig.bot.command("/mode config").startswith("All settings are as in config.toml again.")
     # ... and here it has a size of its own, which the strong case would then take as well.
-    rig.bot.m = dataclasses.replace(defaults.mt5, gold_lots=0.2, gold_lots_strong=0.0)
+    rig.bot.m = dataclasses.replace(rig.cfg.mt5, gold_lots=0.2, gold_lots_strong=0.0)
     rig.bot.command("/set gold_lots 0.5 yes")
     rig.bot.command("/set gold_lots_strong 0.05")
     assert rig.bot.s.default("gold_lots") == 0.2 and rig.bot.s.changed() == {"gold_lots": 0.5, "gold_lots_strong": 0.05}

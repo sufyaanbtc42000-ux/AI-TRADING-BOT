@@ -112,7 +112,10 @@ class FakeTerminal:
 
 
 class Rig:
-    def __init__(self, defaults, monkeypatch):
+    def __init__(self, defaults, monkeypatch, shipped=False):
+        if not shipped:  # how the bot works is tested with these two, whatever config.default.toml gives them today
+            plain = dataclasses.replace(defaults.mt5, demo_preset="", risk_nitro=0.02)
+            defaults = dataclasses.replace(defaults, mt5=plain)
         self.cfg = defaults
         self.terminal = FakeTerminal()
         self.telegram = Telegram("t", CHAT)
@@ -348,8 +351,8 @@ def test_daily_loss_limit_and_drawdown_halt(rig):
     assert rig.opened() and rig.bot.store.get("halted") == ""
 
 
-def test_open_risk_is_capped_across_all_trades(rig, defaults):
-    rig.bot.m = dataclasses.replace(defaults.mt5, max_open_risk=0.03)
+def test_open_risk_is_capped_across_all_trades(rig):
+    rig.bot.m = dataclasses.replace(rig.cfg.mt5, max_open_risk=0.03)
     rig.plans = {"nitro": Setup(1, 2.0, 0)}
     rig.tick()
     volumes = [s[3] for s in rig.opened()]
@@ -685,6 +688,9 @@ def test_a_lost_connection_is_not_blamed_on_the_algo_trading_button(rig, monkeyp
         clock[0] += 200
         rig.tick()
     assert sum("no connection to the broker for 5 minutes" in s for s in rig.said) == 1 and rig.opened() == []
+    # It says where to look, and what to do when the broker no longer takes the account.
+    told = next(s for s in rig.said if "no connection to the broker for 5 minutes" in s)
+    assert '"No connection"' in told and '"Invalid account"' in told and "File, Login to Trade Account" in told
     rig.terminal.connected = True
     rig.tick()
     assert sum("connected to the broker again, after 10 minutes" in s for s in rig.said) == 1
@@ -808,7 +814,13 @@ def test_status_does_not_say_looking_where_a_style_cannot_trade(rig):
     assert f"MODERATE (1h candles): not on {GOLD} (another trade is open there)" in rig.bot.status()
     rig.terminal.allowed = False
     rig.tick(new_candle=False)
-    assert "SNIPER (4h candles): not looking: MetaTrader does not let the bot trade" in rig.bot.status()
+    assert 'SNIPER (4h candles): not looking: the "Algo Trading" button in MetaTrader is off' in rig.bot.status()
+    rig.terminal.allowed, rig.terminal.connected = True, False
+    rig.tick(new_candle=False)
+    assert "SNIPER (4h candles): not looking: MetaTrader has no connection to the broker" in rig.bot.status()
+    rig.terminal.allowed = False  # both: the connection comes first, as nothing else can be put right without it
+    rig.tick(new_candle=False)
+    assert "SNIPER (4h candles): not looking: MetaTrader has no connection to the broker" in rig.bot.status()
 
 
 def test_small_breaches_of_the_entry_rules_are_asked_about(rig):

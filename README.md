@@ -139,7 +139,7 @@ counts its limits afresh, and opens nothing on a real account without that line.
 
 | Style | Candles | Idea | Risk per trade |
 | --- | --- | --- | --- |
-| `nitro` | 15 min | Breakouts beyond the last 20 candles. Many trades, closed after 8 hours at most | 2% |
+| `nitro` | 15 min | Breakouts beyond the last 20 candles. Many trades, closed after 8 hours at most | 1% |
 | `moderate` | 1 hour | 20/50 EMA cross in the direction of the 200 EMA, held until the cross turns | 1% |
 | `sniper` | 4 hours | A pullback that ends inside a strong trend. Few trades, target three times the stop | 0.5% |
 | `ema` | 1 hour | BTC and gold only. Trades when five EMAs come into line: the 55 turns (changes colour, measured over three candles), the 20 is beyond the 200, and the price is beyond the 233 and the 987. Leaves when the 55 turns back or the 20 crosses the 200 | 1% |
@@ -236,7 +236,7 @@ or for a strong one.
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
-| Gold lots | Gold with a size you choose instead of a share of the account. 0.10 lots are 10 ounces: each dollar the price moves is 10 dollars | sized by risk |
+| Gold lots | Gold with a size you choose instead of a share of the account. 0.10 lots are 10 ounces: each dollar the price moves is 10 dollars. It counts in full for the styles that made money on gold in the backtest | sized by risk |
 | Gold lots for a strong case | The size when the style made money in the backtest and trades with the longer trend. Where the open trades leave no room for half of it, the trade is taken as a usual one | the same |
 | Most one trade may lose | A size that would lose more at its stop-loss is cut to fit | 5% |
 | Most all open trades may lose | No new trade beyond this. A trade is cut to the room that is left, and not opened when less than half of it fits | 6% |
@@ -248,6 +248,19 @@ or for a strong one.
 cut to 5% of the account, open trades up to 15%, a stop for the day at 10%, a halt at 30%
 below the highest value, and a trailing stop on every trade. `/sizes` shows what each style
 would trade on gold right now and what that loses at its stop-loss.
+
+**The size follows the evidence.** A size you choose for gold counts in full for a style only
+where the backtest on your broker's prices shows that this style made money on gold
+(`/lessons`). Every other style trades less: what its share of the account gives, or the
+broker's smallest size where the share is too small for that, and never more than the size
+you chose. Its trade message says so. A style gets the full size as soon as a later backtest
+finds that it made money, and loses it when one no longer does. With `/off judge` nothing is
+weighed, and the size counts for every style.
+
+**A demo account starts with Aggressive gold by itself**, because no real money is at risk
+there, and says so on Telegram. "As in config.toml" under `/settings` takes it back, and
+`demo_preset = ""` in `config.toml` stops it. On a real account the bot never raises
+anything without your yes.
 
 **What a fixed size means.** A stop-loss sits about 0.4% of the price away for `nitro`, 1%
 for `moderate` and `ema`, and 2% or more for `sniper` and `swing`. As an example: with gold
@@ -284,6 +297,9 @@ it shows the last arguments about a trade. The usual reasons for a quiet bot:
 
 - No candle has finished since the start, or the market is closed. Gold rests at weekends.
 - No setup. The slower styles see a few a month, `swing` a few a year.
+- MetaTrader has no connection to the broker. After five minutes the bot says so, and what
+  to look at: the internet, a broker that is closed for the weekend, or an account that the
+  broker no longer accepts, such as a demo account that has run out.
 - The judge holds back a style that lost money in the backtest (`/lessons`).
 - A question was not answered in time.
 - MetaTrader has too few candles of a symbol: `ema` needs 2,500 of an hour, `swing` 600 of a
@@ -291,7 +307,8 @@ it shows the last arguments about a trade. The usual reasons for a quiet bot:
   more have loaded.
 - On a small account, the broker's smallest gold trade (0.01 lots) risks more than the
   style's share. The bot then asks you, and beyond what one trade may lose it leaves the
-  setup. `/sizes` shows this for each style. A fixed size for gold makes it trade without asking.
+  setup. `/sizes` shows this for each style. Once you have chosen a size for gold that the
+  broker allows, the smallest trade is taken without asking.
 
 ### The big picture and the news
 
@@ -361,7 +378,8 @@ new one. `/profit` gives results per style, `/daily` per day and `/trades` the l
 `/close` lists the open trades to close, and `/close gold`, `/close nitro` or `/close all`
 closes them at once ("all gold" is every trade on gold, and no other). Under each trade
 message are the buttons "Close it" and "Stop to entry price". A daily report comes after
-00:00 UTC: if it does not, the bot or the PC is not running.
+00:00 UTC: if it does not, the bot or the PC is not running. It also says what became of
+that day's setups, such as "taken (1), left by the judge (2)", or that no style saw one.
 
 ### Keeping the MetaTrader 5 bot running
 

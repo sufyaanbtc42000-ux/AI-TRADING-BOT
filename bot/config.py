@@ -63,6 +63,7 @@ class Mt5Config:
     gold_lots: float
     gold_lots_strong: float
     trail_always: bool
+    demo_preset: str
     news_minutes: int
     max_spread: float
     cooldown_losses: int
@@ -195,6 +196,7 @@ def validate(cfg: Config) -> None:
     need(0 < m.max_open_risk <= 0.5, "mt5: max_open_risk must be between 0 and 0.5")
     need(0 < m.max_trade_risk <= 0.2, "mt5: max_trade_risk must be between 0 and 0.2")
     need(0 <= m.gold_lots <= 10 and 0 <= m.gold_lots_strong <= 10, "mt5: gold_lots must be between 0 (off) and 10")
+    need(m.demo_preset in ("", "aggressive"), 'mt5: demo_preset must be "aggressive" or ""')
     need(0 <= m.news_minutes <= 240, "mt5: news_minutes must be between 0 (off) and 240")
     need(0 < m.max_spread < 1, "mt5: max_spread must be between 0 and 1")
     need(0 <= m.cooldown_losses <= 100, "mt5: cooldown_losses must be between 0 (off) and 100")
