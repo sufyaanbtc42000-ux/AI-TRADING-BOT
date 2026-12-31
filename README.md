@@ -235,20 +235,23 @@ is never taken for a trade while such a question is less than ten minutes old an
 answer, whatever else you send in between, nor as the first thing you send after it, however
 late: a trade is answered with its own buttons, or with its number, as in `yes 3`. The button
 under such a question counts for the account it was asked about, and changes nothing once
-MetaTrader is signed in to another. Going back to gold sized by risk asks too, when that
+MetaTrader is signed in to another. It also counts only for the question as it was asked:
+once a setting or a switch (`/on`, `/off`) has changed since, by you or by an update of the
+bot, the old yes no longer counts, and the bot asks again with the numbers as they stand,
+where the change still needs a yes. Going back to gold sized by risk asks too, when that
 would be a bigger trade than the size you chose, for a usual case or for a strong one.
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
 | Gold lots | Gold with a size you choose instead of a share of the account. 0.10 lots are 10 ounces: each dollar the price moves is 10 dollars. It counts in full for the styles that made money on gold in the backtest | sized by risk |
 | Gold lots for a strong case | The size when the style made money in the backtest and trades with the longer trend. Where the open trades leave no room for half of it, the trade is taken as a usual one | the same |
-| Size of every trade | Each style's share of the account, times this: `x3` trades three times as big. Not for the sizes chosen for gold | x1 |
+| Size of every trade | Each style's share of the account, times this: with `x3` every trade is three times as big. A size chosen for gold stays the most a gold trade can be | x1 |
 | Most one trade may lose | A size that would lose more at its stop-loss is cut to fit | 5% |
 | Most all open trades may lose | No new trade beyond this. A trade is cut to the room that is left, and not opened when less than half of it fits | 6% |
 | Stop for the day after losing | Until 00:00 UTC | 3% |
 | Stop altogether after falling | From the account's highest value, until `/resume` | 15% |
 | Trailing stop on every trade | Instead of only where the backtest favours it, and at every look at the price instead of when a candle finishes. Not for `swing` | off |
-| Tighter trailing stop | The stop follows sooner | off |
+| Tighter trailing stop | Where a stop follows, it starts sooner. By itself it makes no stop follow | off |
 
 **Aggressive gold** sets them together: gold in 0.10 lots, 0.15 for a strong case, every
 other trade three times its share of the account, each trade cut to 5% of the account, open
@@ -258,11 +261,11 @@ and what that loses at its stop-loss.
 
 **The size follows the evidence.** A size you choose for gold counts in full for a style only
 where the backtest on your broker's prices shows that this style made money on gold
-(`/lessons`). Every other style trades less: what its share of the account gives, or the
-broker's smallest size where the share is too small for that, and never more than the size
-you chose. Its trade message says so. A style gets the full size as soon as a later backtest
-finds that it made money, and loses it when one no longer does. With `/off judge` nothing is
-weighed, and the size counts for every style.
+(`/lessons`). Every other style trades less: what its share of the account gives, times the
+size of every trade, or the broker's smallest size where that is too small, and never more
+than the size you chose. Its trade message says so. A style gets the full size as soon as a
+later backtest finds that it made money, and loses it when one no longer does. With
+`/off judge` nothing is weighed, and the size counts for every style.
 
 **A demo account starts with Aggressive gold by itself**, because no real money is at risk
 there, and says so on Telegram. It does that once, when it first meets an account. A demo
@@ -299,10 +302,12 @@ shows both results.
 swing's, and at every look at the price (every 15 seconds) instead of when a candle finishes.
 From the entry price on, the stop moves in steps of a tenth of the first stop distance, and
 each move is reported with the profit that it keeps. The message about a new trade names the
-prices, and says so where the backtest on your broker's prices did better with a stop that
+prices at which the stop moves, as near as that can be said before the broker has filled the
+order, and says so where the backtest on your broker's prices did better with a stop that
 stays. "Tighter trailing stop" starts sooner: from four tenths of the distance on, the stop
 keeps a quarter of the best profit. That is what moving a stop into profit by hand as soon
-as a trade is ahead comes to, and in the tests above it cost most.
+as a trade is ahead comes to, and in the tests above it cost most. It changes how a stop
+follows, not which trades are followed: a trade whose stop does not follow stays as it is.
 
 No trade is closed because you changed one of these two settings, sent `/on trail` after
 `/off trail`, or updated the bot: a trade that is open at that moment is followed by what

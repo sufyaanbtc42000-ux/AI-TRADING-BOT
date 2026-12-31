@@ -214,6 +214,25 @@ def test_the_trailing_stop_only_ever_comes_nearer():
     assert trailed(1, 100, 2, 103, 105) == 105 and trailed(1, 100, 2, 101.5, 100.5) == 100.5
     assert trailed(-1, 100, 2, 97, 102) == 99.25 and trailed(-1, 100, 2, 99, 102) == 102
     assert trailed(-1, 100, 2, 98.5, 102) == 100 and trailed(-1, 100, 2, 97, 99) == 99
+    # Prices are sums of points. One that is the whole distance ahead counts as that, although the
+    # sum comes out a hair short of it, and one that is a point short of it does not.
+    entry, first = 2243.28, 2243.28 - 2226.95
+    assert 2259.61 - entry < first and trailed(1, entry, first, 2259.61, entry) == pytest.approx(2247.3625)
+    assert trailed(1, entry, first, 2259.60, entry) == entry
+    assert 2243.28 - 2230.03 < 0.75 * (2260.95 - 2243.28) < 2243.28 - 2230.02  # between two prices
+    assert trailed(-1, entry, 2260.95 - entry, 2230.03, 2260.95) == 2260.95
+    assert trailed(-1, entry, 2260.95 - entry, 2230.02, 2260.95) == entry
+    # The same at three quarters of the way, bought and sold: 4.23 of 5.64 is there, 4.22 is not.
+    assert 2004.23 - 2000 < 0.75 * (2000 - 1994.36) and trailed(1, 2000.0, 2000 - 1994.36, 2004.23, 1994.36) == 2000
+    assert trailed(1, 2000.0, 2000 - 1994.36, 2004.22, 1994.36) == 1994.36
+    assert 2000 - 1995.77 < 0.75 * (2005.64 - 2000) and trailed(-1, 2000.0, 2005.64 - 2000, 1995.77, 2005.64) == 2000
+    assert trailed(-1, 2000.0, 2005.64 - 2000, 1995.78, 2005.64) == 2005.64
+    # The hair is far thinner than the smallest step of any price: here a quarter of a step is missing.
+    assert trailed(1, 3432.35945, 3432.35945 - 3432.35342, 3432.36397, 3432.35342) == 3432.35342
+    assert trailed(1, 3432.35945, 3432.35945 - 3432.35342, 3432.36398, 3432.35342) == 3432.35945
+    assert 2000.07 - 1996.51 < 2003.63 - 2000.07  # sold, and the whole distance ahead but for a hair
+    assert trailed(-1, 2000.07, 2003.63 - 2000.07, 1996.51, 2000.07) == pytest.approx(1999.18)
+    assert trailed(-1, 2000.07, 2003.63 - 2000.07, 1996.52, 2000.07) == 2000.07
 
 
 def test_the_tighter_stop_keeps_its_share_from_four_tenths_of_the_distance():
@@ -225,11 +244,11 @@ def test_the_tighter_stop_keeps_its_share_from_four_tenths_of_the_distance():
 class Market:
     """Gold on a clock: candles that have finished, and a position opened during the next one."""
 
-    def __init__(self, rig, doubt="", late=5, before=None, side=1, style="nitro"):
+    def __init__(self, rig, doubt="", late=5, before=None, side=1, style="nitro", stop=2.0):
         """`before` is how far the running candle had already gone when the trade was opened."""
         self.step = mt5test.SECONDS[styles.STYLES[style].timeframe]
         self.rig, self.now = rig, 1_000 * self.step
-        rig.plans = {style: Setup(side, 2.0, 0, doubt)}
+        rig.plans = {style: Setup(side, stop, 0, doubt)}
         rig.bars = rig.terminal.bars = lambda s, tf, n: self.candles
         self.candles = [[self.now - self.step, 100, 101, 99, 100.0]]
         rig.terminal.running = before and [self.now, 100, max(before, 100), min(before, 100), 100.0]

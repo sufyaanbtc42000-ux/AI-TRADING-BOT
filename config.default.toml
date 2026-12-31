@@ -71,8 +71,10 @@ gold_lots_strong = 0.0    # 0 for the same size as gold_lots
 # three quarters of its first stop distance, and from the whole distance on it keeps a quarter of
 # the best profit so far.
 trail_always = false
-# The same from four tenths of the distance on. On past prices that cost the slower styles most of
-# what they made.
+# Where a stop-loss follows the price, it then does so from four tenths of the distance on, keeping
+# a quarter of the best profit. It changes how a stop follows, not which trades are followed: a
+# trade whose stop does not follow stays as it is. On past prices it cost the slower styles most
+# of what they made.
 trail_tight = false
 # The seven settings from size down to here, and daily_loss_limit and max_drawdown under [risk], can
 # also be changed from Telegram while the bot runs: /settings

@@ -66,9 +66,10 @@ def trailed(side: int, entry: float, stop: float, best: float, sl: float, lock: 
     price, or further on where it keeps its share of the best profit. Never further away than
     it is."""
     ahead = (best - entry) * side
-    if ahead < lock.even * stop:
+    near = 1e-12 * abs(entry)  # a price that is there but for the rounding of a sum is there
+    if ahead < lock.even * stop - near:
         return sl
-    level = entry + (lock.keep * (best - entry) if ahead >= lock.since * stop else 0.0)
+    level = entry + (lock.keep * (best - entry) if ahead >= lock.since * stop - near else 0.0)
     return max(sl, level) if side > 0 else min(sl, level)
 
 

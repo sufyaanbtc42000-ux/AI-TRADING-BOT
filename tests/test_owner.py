@@ -10,7 +10,7 @@ import types
 from datetime import datetime
 
 import pytest
-from test_judge import BAD, BETTER, FEW, FLAT, GOOD, Market, lesson, teach
+from test_judge import BAD, BETTER, FEW, FLAT, GOOD, Market, again, lesson, teach
 from test_mt5 import CHAT, GOLD, FakeTerminal, Rig, trend
 
 from bot import config, mt5 as mt5_module, mt5test, news as news_module, styles
@@ -39,6 +39,11 @@ def rig(defaults, monkeypatch):
 
 def took(rig):
     return [s for s in rig.said if "took a trade" in s]
+
+
+def mark(rig):
+    """What the Yes button under a question about a setting carries after its command, asked now."""
+    return rig.bot._tag() + rig.bot._asked()
 
 
 def press(rig, data, message_id=77, chat=CHAT):
@@ -131,7 +136,7 @@ def test_settings_are_changed_with_buttons_and_a_yes_where_more_can_be_lost(rig)
                             ("10%", "~set max_trade_risk 0.1")], [("« Settings", "~settings")]]
     ask = rig.bot.command("/set max_trade_risk 0.1")
     assert "from 5% to 10% (1,000.00 USD now)" in ask and rig.bot.s.get("max_trade_risk") == 0.05
-    assert ask.buttons == [[("Yes, change it", f"~set max_trade_risk 0.1 yes {rig.bot._tag()}"), ("No", "~settings")]]
+    assert ask.buttons == [[("Yes, change it", f"~set max_trade_risk 0.1 yes {mark(rig)}"), ("No", "~settings")]]
     assert rig.bot.command("/set max_trade_risk 0.1 no").buttons == ask.buttons and rig.bot.s.changed() == {}
     done = rig.bot.command("/set max_trade_risk 0.1 yes")
     assert rig.bot.s.get("max_trade_risk") == 0.1 and done.startswith("Most one trade may lose is now: 10%.")
@@ -159,7 +164,7 @@ def test_the_size_of_every_trade_is_a_setting(rig):
     ask = rig.bot.command("/set size x2")  # more to lose: asked back
     assert ask.startswith("Size of every trade: from x1 to x2 (1% to 4% of the account on a trade).\nThat can lose "
                           "more money than now. Change it?") and rig.bot.s.get("size") == 1.0
-    assert ask.buttons == [[("Yes, change it", f"~set size 2 yes {rig.bot._tag()}"), ("No", "~settings")]]
+    assert ask.buttons == [[("Yes, change it", f"~set size 2 yes {mark(rig)}"), ("No", "~settings")]]
     assert rig.bot.command("/set size 2 yes").startswith("Size of every trade is now: x2.")
     rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
     rig.tick()
@@ -180,6 +185,16 @@ def test_the_size_of_every_trade_is_a_setting(rig):
     assert rig.bot.command("/set size 50").startswith(
         "Size of every trade was not changed: it must be between x0.1 and x10.")
     assert rig.bot.command("/set size big").startswith('Size of every trade was not changed: "big" is not a number.')
+    assert rig.bot.command("/set size 1_0").startswith('Size of every trade was not changed: "1_0" is not a number.')
+    for typed in ("5%", "3%x", "x3%", "%3"):  # a share of the account is what the limits are set in
+        assert rig.bot.command(f"/set size {typed}").startswith(
+            "Size of every trade was not changed: it is a number of times, such as x3, and no share of the account.")
+    assert rig.bot.command("/set gold_lots 0.1%").startswith(
+        "Gold lots was not changed: it is a number of lots, such as 0.10, and no share of the account.")
+    assert rig.bot.command("/set max_trade_risk 4%").startswith("Most one trade may lose is now: 4%.")
+    assert rig.bot.command("/set max_trade_risk 4%%").startswith('Most one trade may lose is now: 4%.')
+    assert rig.bot.command("/set max_trade_risk %4").startswith('Most one trade may lose was not changed: "%4" is not')
+    rig.bot.command("/set max_trade_risk 5%")
     assert rig.bot.s.get("size") == 0.5 and "Changed settings: size of every trade x0.5" in rig.bot.status()
     for typed in ("3", "x3", "3x", "\u00d73", "X 3"):
         assert rig.bot.s.read("size", typed) == 3.0
@@ -215,7 +230,7 @@ def test_aggressive_gold_is_shown_first_and_switched_on_with_a_yes(rig):
     shown = rig.bot.command("/mode aggressive")
     assert rig.bot.s.changed() == {} and "  Gold lots: 0.10\n  Gold lots for a strong case: 0.15\n" in shown
     assert "  Most all open trades may lose: 15% (1,500.00 USD now)" in shown and "REAL" not in shown
-    assert shown.buttons == [[("Yes, switch it on", f"~mode aggressive yes {rig.bot._tag()}"), ("No", "~settings")]]
+    assert shown.buttons == [[("Yes, switch it on", f"~mode aggressive yes {mark(rig)}"), ("No", "~settings")]]
     on = rig.bot.command("/mode aggressive yes")
     assert rig.bot.s.changed() == {k: v for k, v in AGGRESSIVE.items() if k != "max_trade_risk"}
     assert rig.bot.s.on("trail_always") and (rig.bot.s.get("gold_lots"), rig.bot.s.get("gold_lots_strong")) == (0.10, 0.15)
@@ -250,8 +265,9 @@ def test_a_demo_account_that_an_earlier_version_set_up_gets_what_was_added_since
     rig, told = start(earlier)
     assert rig.bot.s.get("size") == 3.0 and told == [
         "New in the Aggressive gold settings that this demo account runs with: size of every trade x3 (1.5% to 3% "
-        "of the account on a trade). It does not change the sizes chosen for gold. No real money is at risk here, "
-        "and /settings changes it back."]
+        "of the account on a trade). The sizes chosen for gold stay the most a gold trade can be. No real money "
+        "is at risk here, and /settings changes it back."]
+    assert told[0].buttons == [[("Settings", "settings"), ("What a gold trade would be now", "sizes")]]
     assert not any("starts with the Aggressive gold settings" in s for s in rig.said)
     # Once: taken back, it stays taken back, also after the bot is started again.
     assert rig.bot.command("/set size 1").startswith("Size of every trade is now: x1.")
@@ -1027,9 +1043,9 @@ def test_the_stop_goes_to_the_entry_price_without_waiting_for_the_candle(rig, tm
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BAD))
     rig.bot.s.set("trail_always", 1.0)
     market = Market(rig)
-    assert ("\nThe stop-loss follows by itself: once the price reaches 101.6 it moves to the entry price, and from "
-            "102.1 on it keeps 25% of the best profit so far. In the backtest here a stop that stays did better: "
-            "+40.0R against -40.0R. /settings") in took(rig)[0]
+    assert ("\nThe stop-loss follows by itself: once the price reaches about 101.6 it moves to the entry price, and "
+            "from about 102.1 on it keeps 25% of the best profit so far. In the backtest here a stop that stays did "
+            "better: +40.0R against -40.0R. /settings") in took(rig)[0]
     rig.terminal.price[GOLD] = (101.5, 101.6)  # not quite three quarters of the stop distance ahead
     rig.tick(new_candle=False)
     assert market.position.sl == 98.1
@@ -1081,7 +1097,8 @@ def test_the_tighter_stop_keeps_a_share_of_the_profit_sooner(rig, tmp_path):
     market = Market(rig)
     # What the backtest found about the usual rule is not said about this one, which it did not try.
     assert "BUY 2 " in took(rig)[0] and "did better" not in took(rig)[0] and (
-        "\nThe stop-loss follows by itself: from 100.9 on it keeps 25% of the best profit so far.\n") in took(rig)[0]
+        "\nThe stop-loss follows by itself: from about 100.9 on it keeps 25% of the best profit so far.\n"
+    ) in took(rig)[0]
     assert "Arguing about each trade: on, tighter trailing stops on every trade but swing's: on" in rig.bot.status()
     rig.terminal.price[GOLD] = (100.8, 100.9)  # 0.7 ahead: not four tenths of the stop distance yet
     rig.tick(new_candle=False)
@@ -1100,11 +1117,36 @@ def test_the_tighter_stop_keeps_a_share_of_the_profit_sooner(rig, tmp_path):
     assert market.position.sl == 100.7
 
 
+def test_the_tighter_stop_moves_at_the_price_named_after_the_stop_went_to_the_entry_price_by_hand(rig, tmp_path):
+    """There the stop moves in steps of a tenth of the first distance, which is just what the tighter
+    stop keeps at the price it names: rounded to the symbol's prices, that is a step all the same."""
+    rig.bot.s.set("trail_always", 1.0)
+    rig.bot.s.set("trail_tight", 1.0)
+    for stop, named, sl in ((2.31, 101.03, 100.33), (2.33, 101.04, 100.33), (2.37, 101.05, 100.34)):
+        again(rig)
+        market = Market(rig, stop=stop)
+        assert f"follows by itself: from about {named} on it keeps" in took(rig)[-1]
+        rig.terminal.price[GOLD] = (100.5, 100.6)
+        assert "to the entry price 100.1." in rig.bot.command(f"/be {market.position.ticket}")
+        rig.terminal.price[GOLD] = (round(named - 0.01, 2), named + 0.09)
+        rig.tick(new_candle=False)
+        assert market.position.sl == 100.1
+        rig.terminal.price[GOLD] = (named, named + 0.1)
+        rig.tick(new_candle=False)
+        assert market.position.sl == sl
+        # From there on a move has to be a tenth of the first distance: one that is short of it by more
+        # than the rounding of a price is not made.
+        short = round(100.1 + (sl - 100.1 + stop / 10 - 0.02) * 4, 2)
+        rig.terminal.price[GOLD] = (short, short + 0.1)
+        rig.tick(new_candle=False)
+        assert market.position.sl == sl
+
+
 def test_a_trade_sold_short_goes_to_its_entry_price_too_and_the_switch_stops_it(rig, tmp_path):
     rig.bot.s.set("trail_always", 1.0)
     market = Market(rig, side=-1)  # sold at 100, stop 102
-    assert took(rig)[0].endswith("\nThe stop-loss follows by itself: once the price reaches 98.5 it moves to the "
-                                 "entry price, and from 98 on it keeps 25% of the best profit so far.")
+    assert took(rig)[0].endswith("\nThe stop-loss follows by itself: once the price reaches about 98.5 it moves to "
+                                 "the entry price, and from about 98 on it keeps 25% of the best profit so far.")
     rig.terminal.price[GOLD] = (98.3, 98.6)  # it is bought back at the higher of the two prices
     rig.tick(new_candle=False)
     assert market.position.sl == 102.0
@@ -1130,8 +1172,8 @@ def test_a_trade_sold_short_goes_to_its_entry_price_too_and_the_switch_stops_it(
 def test_only_the_owners_wish_moves_a_stop_between_candles(rig, tmp_path):
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))  # the backtest favours it, the owner has set nothing
     market = Market(rig)
-    assert ("\nThe stop-loss follows by itself: once the price reaches 101.6 it moves to the entry price, and from "
-            "102.1 on it keeps 25% of the best profit so far, each time a candle finishes.\n") in took(rig)[0]
+    assert ("\nThe stop-loss follows by itself: once the price reaches about 101.6 it moves to the entry price, and "
+            "from about 102.1 on it keeps 25% of the best profit so far, each time a candle finishes.\n") in took(rig)[0]
     rig.terminal.price[GOLD] = (103.0, 103.1)
     rig.tick(new_candle=False)
     assert market.position.sl == 98.1  # the backtest only knows finished candles
@@ -1204,6 +1246,95 @@ def test_a_stop_nearer_than_the_broker_allows_waits(rig, tmp_path):
     rig.terminal.price[GOLD] = (101.7, 101.8)
     rig.tick(new_candle=False)
     assert market.position.sl == 101.45
+
+
+def test_the_prices_named_for_the_stop_are_the_first_at_which_it_moves(rig, tmp_path):
+    rig.bot.s.set("trail_always", 1.0)
+
+    def named(side, stop, even, since, short_of, there):
+        """A trade with this stop distance names these two prices. Its stop moves at the first, and not before."""
+        again(rig)
+        market = Market(rig, side=side, stop=stop)
+        assert (f"once the price reaches about {even} it moves to the entry price, and from about {since} on it "
+                "keeps 25% of the best profit so far.") in took(rig)[-1]
+        for price, sl in ((short_of, market.position.sl), (there, market.position.price)):
+            rig.terminal.price[GOLD] = price
+            rig.tick(new_candle=False)
+            assert market.position.sl == sl
+
+    # Bought at 100.1 or sold at 100. Three quarters of 2.5 are 1.875, which lies between two prices.
+    named(1, 2.5, "101.98", "102.6", (101.97, 102.07), (101.98, 102.08))
+    named(-1, 2.5, "98.12", "97.5", (98.03, 98.13), (98.02, 98.12))
+    # The distance that counts is the one to the stop-loss as it was sent, a price like any other: 98.07 and 98.06.
+    named(1, 2.027, "101.63", "102.13", (101.62, 101.72), (101.63, 101.73))
+    named(1, 2.044, "101.63", "102.14", (101.62, 101.72), (101.63, 101.73))
+    named(-1, 2.4, "98.2", "97.6", (98.11, 98.21), (98.1, 98.2))  # where the sums come out a hair off
+    rig.bot.command("/set trail_tight on")
+    again(rig)
+    Market(rig, stop=2.3)  # four tenths of 2.3 are 0.92, a price as it is: no further than that
+    assert "follows by itself: from about 101.02 on it keeps" in took(rig)[-1]
+
+
+def test_a_price_above_a_hundred_thousand_is_named_to_the_cent(rig, tmp_path):
+    """A number is shown with six digits unless more are asked for: the whole dollars of such a price."""
+    assert [mt5_module.exact(n) for n in (104234.56, 100.10000000000001, 98.0, 0.5123)] == [
+        "104234.56", "100.1", "98", "0.5123"]
+    rig.bot.s.set("trail_always", 1.0)
+    step = mt5test.SECONDS[styles.STYLES["nitro"].timeframe]
+    rig.bars = rig.terminal.bars = lambda s, tf, n: [[999 * step, 104234.0, 104300.0, 104200.0, 104234.46]]
+    rig.terminal.price[GOLD], rig.terminal.per_lot = (104234.46, 104234.56), 1.0
+    rig.plans = {"nitro": Setup(1, 250.25, 500.5, "the candle is long")}
+    rig.tick()
+    rig.plans = {}
+    # With its symbol, a price is shown to the symbol's digits: no rounding of a sum, and no power of ten.
+    gold = rig.bot._symbol(GOLD)
+    assert [mt5_module.exact(n, gold) for n in (104234.5679, 100.10000000000001, 98.0, 2000.0, 0.005)] == [
+        "104234.57", "100.1", "98", "2000", "0.01"]
+    small, whole = dataclasses.replace(gold, digits=8, point=1e-8), dataclasses.replace(gold, digits=0, point=1.0)
+    assert mt5_module.exact(0.00002345, small) == "0.00002345" and mt5_module.exact(0.5, small) == "0.5"
+    assert mt5_module.exact(43100.0, whole) == "43100" and mt5_module.exact(100.0, whole) == "100"
+    assert "once the price reaches about 0.0000242 it moves to the entry price, and from about 0.00002445 on" in (
+        rig.bot._following(styles.STYLES["nitro"], small, 1, 0.00002345, 0.00002245))
+    assert "XAUUSD.s at about 104234.56?\n" in rig.said[-1]
+    assert "\nStop-loss 103984.31, target 104735.06, risk about" in rig.said[-1]
+    rig.bot.command("/yes")
+    assert "XAUUSD.s at about 104234.56\nStop-loss 103984.31, target 104735.06, risk about" in took(rig)[0]
+    assert ("once the price reaches about 104422.25 it moves to the entry price, and from about 104484.81 on it "
+            "keeps 25% of the best profit so far.") in took(rig)[0]
+    ticket = rig.terminal.open_positions[0].ticket
+    assert rig.bot.command(f"/be {ticket}") == (
+        "nitro XAUUSD.s: not yet. The price (104234.46) has to be above the entry price 104234.56 first, by more "
+        "than the broker's smallest distance for a stop.")
+    rig.terminal.price[GOLD] = (104300.0, 104300.1)
+    assert rig.bot.command(f"/be {ticket}") == (
+        "nitro XAUUSD.s: stop-loss moved from 103984.31 to the entry price 104234.56. From here this trade can "
+        "lose no more than its costs.")
+    assert "from 104234.56, stop 104234.56" in rig.bot.status()
+    filled = rig.terminal.open_positions[0]  # in two parts: the broker gives the price between them
+    rig.terminal.open_positions[0] = dataclasses.replace(filled, price=104234.5679)
+    assert "from 104234.57, stop 104234.56" in rig.bot.status()
+    rig.terminal.open_positions[0] = filled
+    assert rig.bot.command(f"/be {ticket}") == (
+        "nitro XAUUSD.s: its stop-loss (104234.56) is at its entry price or better already.")
+    rig.terminal.price[GOLD] = (104500.11, 104500.21)
+    rig.tick(new_candle=False)
+    assert rig.said[-1].startswith("NITRO moved the stop-loss of XAUUSD.s from 104234.56 to 104300.95, which keeps ")
+
+
+def test_a_note_that_lacks_a_part_stops_no_round(rig, tmp_path):
+    """No version of this program wrote such notes. A file that was damaged still stops no round."""
+    rig.bot.s.set("trail_always", 1.0)
+    market = Market(rig)
+    for note in ({"trail": True}, {"before": 100.0}, {"trail": False, "first": 2.0, "before": 100.0, "rule": "fast",
+                                                      "from": 0}):
+        rig.bot.store.set(notes=json.dumps({str(market.position.ticket): note}))
+        market.finish(101.0, 100.5)
+        assert kept_about(rig, market)["first"] == 2.0 and market.position.sl == 98.1
+    # A rule without the moment from which it counts: that moment is now, and what the price did before
+    # moves no stop.
+    rig.bot.store.set(notes=json.dumps({str(market.position.ticket): {"trail": False, "first": 2.0, "rule": "fast"}}))
+    market.finish(104.0, 100.5)
+    assert kept_about(rig, market)["from"] > 0 and market.position.sl == 98.1
 
 
 def test_a_stop_just_short_of_the_entry_price_goes_there_without_waiting_for_a_step(rig, tmp_path):
@@ -1646,6 +1777,8 @@ def test_the_outlook_tells_where_each_symbol_is_heading(rig, tmp_path):
     # Where no day pointed either way, nothing is said about past calls.
     daily[GOLD] = [[0, 100.0, 101.0, 99.0, 100.0]] * 250
     assert f"{GOLD}: no clear direction for at least 50 days. Price 100, 5 days +0.0%, 21 days +0.0%. SWING" in rig.bot.command("/outlook")
+    daily[GOLD] = [[0, 104234.56, 104240.0, 104230.0, 104234.56]] * 250  # named to the cent, however big it is
+    assert f"{GOLD}: no clear direction for at least 50 days. Price 104234.56, 5 days" in rig.bot.command("/outlook")
     daily[GOLD] = trend(249, 100, 0.5)
     assert f"{GOLD}: too few daily candles to say (249)" in rig.bot.command("/outlook")
     daily[GOLD] = trend(250, 100, 0.5)
@@ -2338,7 +2471,8 @@ def test_a_yes_to_a_question_about_a_setting_counts_on_its_account_only(rig, mon
     asked = say(rig, "/mode aggressive")[0]
     here = rig.bot._tag()
     assert len(here) == 7 and here[0] == "@" and int(here[1:], 16) >= 0
-    assert asked.buttons[0][0] == ("Yes, switch it on", f"~mode aggressive yes {here}")
+    assert asked.buttons[0][0] == ("Yes, switch it on", f"~mode aggressive yes {mark(rig)}")
+    assert mark(rig).startswith(here) and len(mark(rig)) == 11 and int(mark(rig)[7:], 16) >= 0
     rig.terminal.login, rig.terminal.real = 8, True  # MetaTrader is signed in to a real account meanwhile
     rig.tick(new_candle=False)
     assert rig.bot._tag() != here and rig.bot.pending == (1000.0 + mt5_module.CONFIRM, "")
@@ -2353,7 +2487,8 @@ def test_a_yes_to_a_question_about_a_setting_counts_on_its_account_only(rig, mon
     assert rig.bot.s.changed() == {}
     # Asked here, it counts here: by its button, and typed out in full as before.
     again = say(rig, "/mode aggressive")[0]
-    assert "This is a REAL account." in again and again.buttons[0][0][1] == f"~mode aggressive yes {rig.bot._tag()}"
+    assert "This is a REAL account." in again
+    assert again.buttons[0][0][1] == f"~mode aggressive yes {mark(rig)}"
     press(rig, again.buttons[0][0][1])
     rig.tick(new_candle=False)
     assert rig.said[-1].startswith("Aggressive gold is on.") and rig.bot.s.get("gold_lots") == 0.1
@@ -2362,6 +2497,129 @@ def test_a_yes_to_a_question_about_a_setting_counts_on_its_account_only(rig, mon
     # A word that begins like the mark is a value like any other, and no other command looks for one.
     assert say(rig, "/set max_trade_risk @x")[0].startswith("Most one trade may lose was not changed")
     assert say(rig, "/close @x") == say(rig, "/close yes @x") == ["The bot has no open trade."]
+
+
+def test_a_yes_button_counts_for_the_question_as_it_was_asked(rig, monkeypatch):
+    again = mt5_module.AGAIN
+    assert again == "Something has changed since that question was asked, so here it is as it stands now.\n"
+
+    def pressed(data):
+        press(rig, data)
+        rig.tick(new_candle=False)
+        return rig.said[-1]
+
+    rig.tick()
+    # A question of the version before this one: its button named the account alone, and what that
+    # version set as Aggressive gold had no size of every trade in it. It is asked as it stands now.
+    asked = pressed(f"~mode aggressive yes {rig.bot._tag()}")
+    assert asked.startswith(again + "Aggressive gold would set:\n") and rig.bot.s.changed() == {}
+    assert "  Size of every trade: x3 (1.5% to 5% of the account on a trade)\n" in asked
+    assert asked.buttons == [[("Yes, switch it on", f"~mode aggressive yes {mark(rig)}"), ("No", "~settings")]]
+    # The same where what the bot would set has changed since the question was asked.
+    data = asked.buttons[0][0][1]
+    monkeypatch.setitem(AGGRESSIVE, "size", 5.0)
+    anew = pressed(data)
+    assert anew.startswith(again) and "  Size of every trade: x5 (2.5% to 5% of the account" in anew
+    assert anew.buttons[0][0][1] != data and rig.bot.s.changed() == {}
+    monkeypatch.setitem(AGGRESSIVE, "size", 3.0)
+    for other in (data[:-1] + ("0" if data[-1] != "0" else "1"), data[:-1], data + "0"):  # the whole mark counts
+        assert pressed(other).startswith(again) and rig.bot.s.changed() == {}
+    assert pressed(data).startswith("Aggressive gold is on.\n") and rig.bot.s.get("size") == 3.0
+    # Pressed twice, it has been done: nothing is asked or changed a second time.
+    assert pressed(data).startswith("Aggressive gold is on already.\n") and rig.bot.pending == mt5_module.OVER
+    shown = say(rig, "/mode aggressive")[0]
+    assert shown == f"Aggressive gold is on already.\n{rig.bot.sizes()}" and shown.buttons == rig.bot.panel().buttons
+    say(rig, "/mode config yes")
+    # One setting. Its question said what the change comes to with the other settings as they were.
+    asked = say(rig, "/set size 2")[0]
+    assert asked.startswith("Size of every trade: from x1 to x2 (1% to 4% of the account on a trade).\n")
+    say(rig, "/set max_trade_risk 2%")
+    anew = pressed(asked.buttons[0][0][1])
+    assert anew.startswith(again + "Size of every trade: from x1 to x2 (1% to 2% of the account on a trade).\n")
+    assert anew.buttons[0][0][1] == f"~set size 2 yes {mark(rig)}" and rig.bot.s.get("size") == 1.0
+    assert say(rig, "yes")[0].startswith("Size of every trade is now: x2.")  # a typed yes is for the new question
+    assert pressed(anew.buttons[0][0][1]).startswith("Size of every trade is now: x2.")  # done already
+    # A yes that is out of date is not needed where the change can lose no more than the settings do now.
+    asked = say(rig, "/set max_trade_risk 10%")[0]
+    assert asked.startswith("Most one trade may lose: from 2% to 10% (1,000.00 USD now).")
+    say(rig, "/set max_trade_risk 15% yes")
+    assert pressed(asked.buttons[0][0][1]).startswith("Most one trade may lose is now: 10%.")
+    assert rig.bot.pending == mt5_module.OVER
+    # Back to config.toml: its question showed what that would raise. After another change it is asked anew.
+    say(rig, "/mode config yes")
+    say(rig, "/set max_trade_risk 2%")
+    asked = say(rig, "/mode config")[0]
+    assert asked == ("As in config.toml would raise:\n  Most one trade may lose: from 2% to 5% (500.00 USD now)\n"
+                     "That can lose more money than now. Change it?")
+    say(rig, "/set max_open_risk 3%")  # going back would raise this as well by now, which nobody was asked about
+    anew = pressed(asked.buttons[0][0][1])
+    assert anew.startswith(again + "As in config.toml would raise:\n") and len(rig.bot.s.changed()) == 2
+    assert "  Most all open trades may lose: from 3% to 6% (600.00 USD now)\n" in anew
+    assert pressed(anew.buttons[0][0][1]).startswith("All settings are as in config.toml again.")
+    assert rig.bot.s.changed() == {}
+    assert pressed(anew.buttons[0][0][1]).startswith("Settings. Press one to change it.")  # pressed once more
+
+
+def test_a_yes_that_is_out_of_date_raises_nothing_that_its_question_did_not_show(rig, tmp_path):
+    again = mt5_module.AGAIN
+
+    def pressed(data):
+        press(rig, data)
+        rig.tick(new_candle=False)
+        return rig.said[-1]
+
+    rig.terminal.bars = lambda s, tf, n: FakeTerminal.bars(rig.terminal, s, tf, n)
+    rig.tick()
+    # Back to config.toml, asked while the size chosen for gold was bigger than a share of the account
+    # gives: gold was not among what would rise. With a smaller size chosen since, it is.
+    say(rig, "/set gold_lots 0.7 yes")
+    say(rig, "/set daily_loss_limit 1%")
+    asked = say(rig, "/mode config")[0]
+    assert asked == ("As in config.toml would raise:\n  Stop for the day after losing: from 1% to 3% (300.00 USD now)\n"
+                     "That can lose more money than now. Change it?")
+    assert say(rig, "/set gold_lots 0.01")[0].startswith("Gold lots is now: 0.01.")
+    anew = pressed(asked.buttons[0][0][1])
+    assert anew == (again + "As in config.toml would raise:\n  Gold lots: from 0.01 to sized by risk (up to 0.66 "
+                    "lots today)\n  Stop for the day after losing: from 1% to 3% (300.00 USD now)\n"
+                    "That can lose more money than now. Change it?")
+    assert rig.bot.s.changed() == {"gold_lots": 0.01, "daily_loss_limit": 0.01}
+    assert anew.buttons[0][0][1] not in (asked.buttons[0][0][1], "~mode config yes")
+    # Gold back to a share of the account, asked before every trade was made five times as big.
+    say(rig, "/mode config yes")
+    say(rig, "/set gold_lots 0.01 yes")
+    asked = say(rig, "/set gold_lots 0")[0]
+    assert asked.startswith("Gold lots: from 0.01 to sized by risk (up to 0.66 lots today).\n")
+    say(rig, "/set size 5 yes")
+    assert pressed(asked.buttons[0][0][1]) == (
+        again + "Gold lots: from 0.01 to sized by risk (up to 1.66 lots today).\nThat can lose more money than now. "
+        "Change it?")
+    assert rig.bot.s.changed() == {"gold_lots": 0.01, "size": 5.0}
+    # Aggressive gold, asked while the sizes for gold counted only for the styles that made money.
+    say(rig, "/mode config yes")
+    teach(rig, tmp_path, **{name: lesson(BAD) for name in styles.STYLES})
+    asked = say(rig, "/mode aggressive")[0]
+    assert "\nThe sizes for gold count in full for the styles that made money on gold in the backtest" in asked
+    say(rig, "/off judge")
+    anew = pressed(asked.buttons[0][0][1])
+    assert anew.startswith(again + "Aggressive gold would set:\n") and rig.bot.s.changed() == {}
+    assert "\nThe argument about each trade is switched off (/off judge), so the sizes for gold count in full" in anew
+    say(rig, "/on judge")  # as it was asked again: the question holds, and so does its button
+    assert pressed(asked.buttons[0][0][1]).startswith("Aggressive gold is on.\n")
+    # The same when the bot has lost its backtest, or found one, since the question.
+    say(rig, "/mode config yes")
+    asked = say(rig, "/mode aggressive")[0]
+    rig.bot.study = None
+    anew = pressed(asked.buttons[0][0][1])
+    assert anew.startswith(again) and "\nNo backtest is kept here, so the sizes for gold count in full" in anew
+    assert rig.bot.s.changed() == {}
+    # And when config.toml says something else by now: going back to it is another change than the one asked about.
+    say(rig, "/set max_trade_risk 2%")
+    asked = say(rig, "/mode config")[0]
+    assert "  Most one trade may lose: from 2% to 5% (500.00 USD now)\n" in asked
+    rig.bot.m = dataclasses.replace(rig.bot.m, max_trade_risk=0.1)
+    anew = pressed(asked.buttons[0][0][1])
+    assert anew.startswith(again) and "  Most one trade may lose: from 2% to 10% (1,000.00 USD now)\n" in anew
+    assert rig.bot.s.get("max_trade_risk") == 0.02
 
 
 def test_a_yes_on_top_of_the_button_for_several_settings_is_for_no_trade_either(rig):
@@ -2380,11 +2638,11 @@ def test_a_yes_on_top_of_the_button_for_several_settings_is_for_no_trade_either(
     assert rig.opened() == [] and list(rig.bot.questions) == [1]
     # The same where the bot knows of no question any more, as after a restart: the button still
     # carries the change, and a yes typed on top of it is for nothing.
-    for button, done in ((f"~set max_trade_risk 0.2 yes {rig.bot._tag()}", "Most one trade may lose is now: 20%."),
-                         (f"~mode aggressive yes {rig.bot._tag()}", "Aggressive gold is on."),
+    for button, done in (("~set max_trade_risk 0.2 yes {}", "Most one trade may lose is now: 20%."),
+                         ("~mode aggressive yes {}", "Aggressive gold is on."),
                          ("~mode config yes", "All settings are as in config.toml again.")):
         rig.bot.pending = None
-        press(rig, button)
+        press(rig, button.format(mark(rig)))
         said = say(rig, "yes")
         assert said[0].startswith(done) and said[1:] == [CLOSED + TRADE.format("yes")]
     assert rig.opened() == [] and list(rig.bot.questions) == [1]
@@ -2422,7 +2680,7 @@ def test_going_back_to_config_asks_before_it_raises_a_limit(rig):
     assert asked == ("As in config.toml would raise:\n  Most one trade may lose: from 0.5% to 5% (500.00 USD now)\n"
                      "  Stop altogether after falling: from 5% to 15% (1,500.00 USD now)\n"
                      "That can lose more money than now. Change it?")
-    assert asked.buttons == [[("Yes, change them", f"~mode config yes {rig.bot._tag()}"), ("No", "~settings")]]
+    assert asked.buttons == [[("Yes, change them", f"~mode config yes {mark(rig)}"), ("No", "~settings")]]
     assert rig.bot.command("/mode config no") == asked and len(rig.bot.s.changed()) == 4
     assert rig.bot.command("/mode config yes").startswith("All settings are as in config.toml again.")
     assert rig.bot.s.changed() == {}
@@ -2446,7 +2704,7 @@ def test_going_back_to_gold_sized_by_risk_asks_when_that_is_a_bigger_trade(rig):
     asked = rig.bot.command("/set gold_lots 0")
     assert asked == ("Gold lots: from 0.01 to sized by risk (up to 0.66 lots today).\n"
                      "That can lose more money than now. Change it?")
-    assert asked.buttons == [[("Yes, change it", f"~set gold_lots 0 yes {rig.bot._tag()}"), ("No", "~settings")]]
+    assert asked.buttons == [[("Yes, change it", f"~set gold_lots 0 yes {mark(rig)}"), ("No", "~settings")]]
     assert rig.bot.s.get("gold_lots") == 0.01
     rig.bot.command("/set gold_lots 0.66 yes")  # as big as that already
     assert rig.bot.command("/set gold_lots 0").startswith("Gold lots is now: sized by risk.")
@@ -2495,7 +2753,7 @@ def test_a_strong_size_is_compared_as_what_it_comes_to(rig):
     assert rig.bot.command("/set gold_lots_strong 0.05").startswith("Gold lots for a strong case is now: 0.05.")
     asked = rig.bot.command("/set gold_lots_strong 0")  # "the same" as the usual size: ten times what it was
     assert asked.startswith("Gold lots for a strong case: from 0.05 to the same (0.50).\nThat can lose more money")
-    assert asked.buttons[0][0] == ("Yes, change it", f"~set gold_lots_strong 0 yes {rig.bot._tag()}")
+    assert asked.buttons[0][0] == ("Yes, change it", f"~set gold_lots_strong 0 yes {mark(rig)}")
     assert rig.bot.s.get("gold_lots_strong") == 0.05
     assert rig.bot.command("/set gold_lots_strong 0.04").startswith("Gold lots for a strong case is now: 0.04.")
     assert rig.bot.command("/set gold_lots_strong 0.3").endswith("Change it?")  # more than it was, if less than usual

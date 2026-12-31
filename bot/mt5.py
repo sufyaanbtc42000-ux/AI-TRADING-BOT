@@ -44,6 +44,7 @@ STRONG = 3  # points in the argument about a trade from which its case counts as
 STEP = 0.1  # a stop that follows at every look at the price moves on by this share of the first stop distance
 CONFIRM = 600  # seconds for which a typed yes still answers what the bot asked back about a setting
 OVER = (0.0, "")  # such a question that is closed: a yes or no typed after it answers nothing
+AGAIN = "Something has changed since that question was asked, so here it is as it stands now.\n"
 ASKED = "put to you as a question"
 OFFLINE_THEN = "MetaTrader had no connection to the broker"
 LOCKED = "no program may trade on this account"
@@ -156,11 +157,20 @@ def stop_of(pos: Position) -> float:
     return pos.sl if pos.sl else -pos.side * math.inf
 
 
+def exact(price: float, info: Symbol | None = None) -> str:
+    """A price as its symbol has it: to the symbol's digits, without the zeros at the end. Six
+    digits, which is all that `g` alone shows, are the whole dollars of a price above 100,000."""
+    if info is None:
+        return f"{price:.10g}"
+    text = f"{price:.{info.digits}f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 def counts(note: dict, first: list, side: int) -> bool:
     """Whether the candle a trade began in may move its stop-loss: only if the price went
     further in it after the trade was opened than it had before. That is not known, so no,
     for a trade whose order this program did not see through."""
-    if "before" not in note:
+    if "before" not in note or "bar" not in note:
         return False
     if first[0] != note["bar"]:
         return first[0] > note["bar"]  # a later candle, which the trade has seen all of
@@ -400,8 +410,9 @@ class Mt5Bot:
                 self.telegram.send(Message(
                     "New in the Aggressive gold settings that this demo account runs with: "
                     f"{SETTINGS['size'].title.lower()} {self.s.show('size')}{self._worth('size', self.s.get('size'))}. "
-                    "It does not change the sizes chosen for gold. No real money is at risk here, and /settings "
-                    "changes it back.", [[("Settings", "settings"), ("What a gold trade would be now", "sizes")]],
+                    "The sizes chosen for gold stay the most a gold trade can be. No real money is at risk here, "
+                    "and /settings changes it back.",
+                    [[("Settings", "settings"), ("What a gold trade would be now", "sizes")]],
                 ))
         if self.store.get("preset") != name:
             # Once for each account. What the owner has already chosen there is left as it is.
@@ -604,14 +615,25 @@ class Mt5Bot:
 
     def _confirm(self, text: str, yes: str, command: str) -> Message:
         """Ask the owner back before a change that can lose more money. The button carries the
-        change itself. A typed yes counts for it only while nothing else has been said since."""
+        change itself, and a mark for the account and for the settings that the question was
+        asked about. A typed yes counts for it only while nothing else has been said since."""
         self.pending = (time.monotonic() + CONFIRM, f"/{command}")
-        return Message(text, [[(yes, f"~{command} {self._tag()}"), ("No", "~settings")]])
+        return Message(text, [[(yes, f"~{command} {self._tag()}{self._asked()}"), ("No", "~settings")]])
 
     def _tag(self) -> str:
         """A mark for the account, carried by the button under a question about a setting: a yes
         to what was asked on one account changes nothing on another."""
         return "@" + hashlib.blake2s((self.store.get("account") or "").encode(), digest_size=3).hexdigest()
+
+    def _asked(self) -> str:
+        """A mark for what a question about a setting is asked about: the settings and the
+        switches as they are, what config.toml and Aggressive gold would make of them, and
+        whether a backtest is kept. The Yes button carries it after the mark for the account:
+        a yes counts for the question as it was asked."""
+        world = [[self.store.get(f"set:{name}") for name in SETTINGS], [self.s.default(name) for name in SETTINGS],
+                 sorted(AGGRESSIVE.items()), sorted(name for name in self._switchable() if self.off(name)),
+                 bool(self.study)]
+        return hashlib.blake2s(repr(world).encode(), digest_size=2).hexdigest()
 
     def _gone_on(self) -> bool:
         """The owner said something that is no command. A question about a setting is closed
@@ -651,9 +673,19 @@ class Mt5Bot:
         # taken for a trade either while the owner may still mean the setting.
         asked = self.pending
         self.pending = (asked[0], "") if asked and asked[0] > time.monotonic() else None
-        if verb in ("set", "mode") and names[-2:-1] == ["yes"] and names[-1].startswith("@") and (
-                names.pop() != self._tag()):
-            return self.panel("That button was under a question about another account, so nothing was changed.")
+        if verb in ("set", "mode") and names[-2:-1] == ["yes"] and names[-1].startswith("@"):
+            mark = names.pop()
+            if mark[:7] != self._tag():
+                return self.panel("That button was under a question about another account, so nothing was changed.")
+            if mark[7:] != self._asked():
+                # Asked before another change, or by a version of this program that set other values:
+                # the question would read otherwise now, so its yes does not count. What needs no yes
+                # is done all the same, and what needs one is asked anew.
+                reply = self.change(names[:-1]) if verb == "set" else self.mode(names[:-1])
+                if self.pending and self.pending[1]:
+                    return Message(AGAIN + reply, reply.buttons)
+                self.pending = OVER
+                return reply
         if (verb == "set" and names[2:] == ["yes"]) or (verb == "mode" and names[1:] == ["yes"]) or (
                 verb == "settings" and asked and asked[1]):
             self.pending = OVER  # the answer to such a question: a yes or no typed on top of it is for nothing else
@@ -865,6 +897,8 @@ class Mt5Bot:
         if names[:1] != ["aggressive"]:
             return self.panel()
         if names[1:] != ["yes"]:
+            if all(self.s.get(name) == value for name, value in AGGRESSIVE.items()):
+                return Message(f"Aggressive gold is on already.\n{self.sizes()}", self.panel().buttons)
             a = self.account
             lines = ["Aggressive gold would set:"]
             lines += [f"  {SETTINGS[n].title}: {self.s.show(n, v)}{self._worth(n, v, AGGRESSIVE)}"
@@ -1042,13 +1076,13 @@ class Mt5Bot:
             return Message("Whose stop-loss should go to its entry price?", rows)
         info, tag = self._symbol(pos.symbol), f"{self._style(pos).name} {pos.symbol}"
         if pos.sl and (pos.sl - pos.price) * pos.side >= 0:
-            return f"{tag}: its stop-loss ({pos.sl:g}) is at its entry price or better already."
+            return f"{tag}: its stop-loss ({exact(pos.sl, info)}) is at its entry price or better already."
         bid, ask = self.terminal.tick(pos.symbol)
         level = round(pos.price, info.digits) if info else pos.price
         room = (bid - level) if pos.side > 0 else (level - ask)
         if room <= 0 or (info and room < (info.stops_level + 1) * info.point):
-            return (f"{tag}: not yet. The price ({bid if pos.side > 0 else ask:g}) has to be "
-                    f"{'above' if pos.side > 0 else 'below'} the entry price {level:g} first, by more than the "
+            return (f"{tag}: not yet. The price ({exact(bid if pos.side > 0 else ask, info)}) has to be "
+                    f"{'above' if pos.side > 0 else 'below'} the entry price {exact(level, info)} first, by more than the "
                     "broker's smallest distance for a stop.")
         if pos.sl and "first" not in self._note(pos.ticket):  # a trailing stop goes by the first distance
             self._note(pos.ticket, first=(pos.price - pos.sl) * pos.side)
@@ -1056,8 +1090,8 @@ class Mt5Bot:
         if answer is None or answer.code not in DONE:
             return f"{tag}: the broker did not move the stop-loss ({answer.comment if answer else 'no answer'})."
         self._note(pos.ticket, moved="even")
-        was = f"from {pos.sl:g} " if pos.sl else ""
-        return (f"{tag}: stop-loss moved {was}to the entry price {level:g}. "
+        was = f"from {exact(pos.sl, info)} " if pos.sl else ""
+        return (f"{tag}: stop-loss moved {was}to the entry price {exact(level, info)}. "
                 "From here this trade can lose no more than its costs.")
 
     # Reports -------------------------------------------------------------
@@ -1238,7 +1272,8 @@ class Mt5Bot:
             universe = self._universe(style)
             held = [p for p in ours if self._style(p) is style]
             parts = [
-                f"holds {p.symbol} {'long' if p.side > 0 else 'short'} {p.volume:g} from {p.price:g}, stop {p.sl:g}"
+                f"holds {p.symbol} {'long' if p.side > 0 else 'short'} {p.volume:g} from "
+                f"{exact(p.price, self._symbol(p.symbol))}, stop {exact(p.sl, self._symbol(p.symbol))}"
                 + (f", now {self._money(p.profit)}" if p.profit else "") for p in held
             ]
             free = [n for n in universe if n not in {p.symbol for p in held}]
@@ -1349,7 +1384,7 @@ class Mt5Bot:
             days = next((n for n in range(1, len(views) - SETTLED) if views[-1 - n] != views[-1]), 0)
             close, word = bars[-1][4], {1: "UP", -1: "DOWN", 0: "no clear direction"}[views[-1]]
             lasted = f"{days} day{'' if days == 1 else 's'}" if days else f"at least {len(views) - SETTLED} days"
-            text = (f"{symbol}: {word} for {lasted}. Price {close:g}, "
+            text = (f"{symbol}: {word} for {lasted}. Price {exact(close, self._symbol(symbol))}, "
                     f"5 days {close / bars[-6][4] - 1:+.1%}, 21 days {close / bars[-22][4] - 1:+.1%}.")
             past = [f"{name} on {percent(right, of)} of {of} days"
                     for name, (right, of) in zip(("UP", "DOWN"), view_record(bars).values()) if of]
@@ -1576,7 +1611,7 @@ class Mt5Bot:
         the price does from then on. `since` holds the candles finished since the trade began."""
         note = self._note(pos.ticket)
         helps, always = self._trails(style, pos.symbol)
-        new = "trail" not in note
+        new = "trail" not in note or "first" not in note
         if new:
             # The first distance may be on record already: the owner can move a stop before this.
             stop = note.get("first") or ((pos.price - pos.sl) * pos.side if pos.sl else 0)
@@ -1584,7 +1619,7 @@ class Mt5Bot:
         if info is None or not note["first"] > 0:
             return
         rule = self._rule(note["trail"] or always)
-        if rule != note.get("rule", ""):
+        if rule != note.get("rule", "") or (rule and "from" not in note):
             # Followed from now on, or by another rule than until now: what the price did before
             # closes the trade for nobody. The candles count that begin after this moment, and all
             # of them only for a trade that the backtest's rule follows from its start.
@@ -1607,7 +1642,8 @@ class Mt5Bot:
         # A stop at the entry price or better already: followed at every look, it moves on in steps,
         # so that neither the broker nor the owner hears of every tick.
         step = STEP * note["first"] if always and (now - entry) * pos.side >= 0 else 0.0
-        if (sl - now) * pos.side >= max(info.point, step):
+        # Both prices lie on the symbol's grid, the new one by rounding: half a point is no difference.
+        if (sl - now) * pos.side > max(info.point, step) - 0.51 * info.point:
             self._move(style, pos, info, sl)
 
     def _move(self, style: Style, pos: Position, info: Symbol, sl: float) -> None:
@@ -1627,27 +1663,35 @@ class Mt5Bot:
             safe = (sl - entry) * pos.side >= 0 > (stop_of(pos) - entry) * pos.side
             kept = self.terminal.loss_per_lot(pos.symbol, pos.side, pos.price, sl) if sl != entry else None
             self.telegram.send(
-                f"{style.name.upper()} moved the stop-loss of {pos.symbol} " + (f"from {pos.sl:g} " if pos.sl else "")
-                + f"to {sl:g}" + (f", which keeps {self._money(kept * pos.volume)} of its profit" if kept else "")
+                f"{style.name.upper()} moved the stop-loss of {pos.symbol} "
+                + (f"from {exact(pos.sl, info)} " if pos.sl else "")
+                + f"to {exact(sl, info)}"
+                + (f", which keeps {self._money(kept * pos.volume)} of its profit" if kept else "")
                 + (". That is its entry price or better: this trade can lose no more than its costs." if safe else "")
             )
         else:
             log.warning("Could not move the stop of %s: %s", pos.symbol, answer.comment if answer else "no answer")
 
-    def _following(self, style: Style, info: Symbol, plan, price: float) -> str:
-        """What a new trade's message says about its stop-loss, where that follows the price."""
+    def _following(self, style: Style, info: Symbol, side: int, price: float, sl: float) -> str:
+        """What a new trade's message says about its stop-loss, where that follows the price.
+        `sl` is the stop-loss as it is sent: the distance to it is the one that counts."""
         helps, always = self._trails(style, info.name)
         if self.off("trail") or not (helps or always):
             return ""
         lock, lesson = self._lock(), self._lesson(style, info.name)
 
         def at(share: float) -> str:
-            return f"{round(price + plan.side * share * plan.stop, info.digits):g}"
+            """The first price the symbol can have at which the trade is that far ahead."""
+            points = (price + share * (price - sl)) * 10 ** info.digits
+            first = math.ceil(points - 1e-6) if side > 0 else math.floor(points + 1e-6)
+            return exact(first / 10 ** info.digits, info)
 
+        # About: the trade may be filled at another price than the one asked for.
         keeps = f"keeps {lock.keep:.0%} of the best profit so far"
-        text = (f"\nThe stop-loss follows by itself: from {at(lock.since)} on it {keeps}" if lock.since <= lock.even else
-                f"\nThe stop-loss follows by itself: once the price reaches {at(lock.even)} it moves to the entry "
-                f"price, and from {at(lock.since)} on it {keeps}")
+        text = (f"\nThe stop-loss follows by itself: from about {at(lock.since)} on it {keeps}"
+                if lock.since <= lock.even else
+                f"\nThe stop-loss follows by itself: once the price reaches about {at(lock.even)} it moves to the "
+                f"entry price, and from about {at(lock.since)} on it {keeps}")
         text += "." if always else ", each time a candle finishes."
         # Its numbers are those of the usual rule. Where a stop that follows did better, nothing is to be said.
         if lock is FAST and lesson and lesson.trail.total < lesson.all.total:
@@ -1890,12 +1934,12 @@ class Mt5Bot:
                 f"{account.login}@{account.server}", (frozenset(doubts), risk), strong, proven,
                 self.store.get("day"),
             )
-            target = f", target {tp:g}" if tp else ""
+            target = f", target {exact(tp, info)}" if tp else ""
             lapse = f"{patience // 3600} hours" if patience >= 7200 else f"{patience // 60} minutes"
             self.telegram.send(Message(
-                f"{who} asks: {way} {volume:g} {symbol} at about {price:g}?\n"
+                f"{who} asks: {way} {volume:g} {symbol} at about {exact(price, info)}?\n"
                 f"It asks because {' and '.join(words)}.\n"
-                f"Stop-loss {sl:g}{target}, risk about {risk:,.2f} {account.currency} "
+                f"Stop-loss {exact(sl, info)}{target}, risk about {risk:,.2f} {account.currency} "
                 f"({risk / account.equity:.1%} of the account){plain}{note}\n"
                 f"Send /yes {self.asked} to take it or /no {self.asked} to leave it. "
                 f"Without an answer it lapses in {lapse}.",
@@ -1918,16 +1962,17 @@ class Mt5Bot:
                 kept |= {"rule": rule, "from": 0}
             if answer.ticket:
                 self._note(answer.ticket, **kept)
-            target = f", target {tp:g}" if tp else ""
+            target = f", target {exact(tp, info)}" if tp else ""
             size = f"\n{sized[0].upper()}{sized[1:]}." if sized and what == "take" else ""
             if strong and self._gold_lots(symbol, True) > self._gold_lots(symbol):
                 size += "\nThe case is strong, so it asked for the bigger size."
             size += plain
-            size += self._following(style, info, plan, price)
+            size += self._following(style, info, plan.side, price, sl)
             buttons = [[("Close it", f"close {answer.ticket}"), ("Stop to entry price", f"be {answer.ticket}")]]
             self.telegram.send(Message(
-                f"{who} took a trade{' with your yes' if confirmed else ''}: {way} {volume:g} {symbol} at about {price:g}\n"
-                f"Stop-loss {sl:g}{target}, risk about {risk:,.2f} {account.currency} "
+                f"{who} took a trade{' with your yes' if confirmed else ''}: {way} {volume:g} {symbol} "
+                f"at about {exact(price, info)}\n"
+                f"Stop-loss {exact(sl, info)}{target}, risk about {risk:,.2f} {account.currency} "
                 f"({risk / account.equity:.1%} of the account){size}{note}", buttons if answer.ticket else (),
             ))
             return ""

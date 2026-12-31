@@ -37,7 +37,8 @@ SETTINGS = {s.name: s for s in (
             "Each style risks a share of the account on a trade, as config.toml says. This multiplies that "
             "share: with x3 every trade is three times as big, and wins and loses three times as fast. A "
             "trade is still cut to what one trade may lose, and the limit for all open trades still counts. "
-            "It does not change the sizes chosen for gold.", "times", 0.1, 10.0, (1.0, 2.0, 3.0, 5.0)),
+            "A size chosen for gold stays the most a gold trade can be: this only changes a gold trade of a "
+            "style that trades less than that size, by its share.", "times", 0.1, 10.0, (1.0, 2.0, 3.0, 5.0)),
     Setting("max_trade_risk", "Most one trade may lose",
             "No single trade may lose more than this share of the account at its stop-loss. A bigger size is "
             "cut to fit.", "share", 0.005, 0.20, (0.02, 0.05, 0.10)),
@@ -131,10 +132,13 @@ class Settings:
             if word in ("off", "no", "0", "false"):
                 return 0.0
             raise ValueError("send on or off")
+        if "%" in word and s.kind != "share":
+            unit = "a number of times, such as x3" if s.kind == "times" else "a number of lots, such as 0.10"
+            raise ValueError(f"it is {unit}, and no share of the account")
         if s.kind == "times":
             word = word.strip("x\u00d7 ")
         try:
-            number = float(word.rstrip("%"))
+            number = float("" if "_" in word else word.rstrip("%"))
         except ValueError:
             raise ValueError(f'"{text}" is not a number') from None
         # A share may be typed as 5%, as 5 or as 0.05.
