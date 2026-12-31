@@ -14,13 +14,16 @@ MAX_REFUSALS = 5
 
 class Message(str):
     """A text with buttons under it: rows of (label, command) pairs. Pressing one is the
-    same as typing its command."""
+    same as typing its command. With `edit`, the text takes the place of the message with
+    that number instead of being sent as a new one."""
 
     buttons: list[list[tuple[str, str]]]
+    edit: int | None
 
-    def __new__(cls, text: str, buttons=()):
+    def __new__(cls, text: str, buttons=(), edit: int | None = None):
         made = super().__new__(cls, text)
         made.buttons = [list(row) for row in buttons]
+        made.edit = edit
         return made
 
 
@@ -46,7 +49,8 @@ class Telegram:
         """Queue a message. flush() delivers it, so that sending never delays an order."""
         log.info("Alert: %s", text.replace("\n", " | "))
         if self.configured:
-            self.outbox.append(Message(f"{self.prefix}{text}"[:4000], getattr(text, "buttons", ())))
+            self.outbox.append(Message(f"{self.prefix}{text}"[:4000], getattr(text, "buttons", ()),
+                                       getattr(text, "edit", None)))
 
     def send_once(self, key: str, text: str, every: float = 6 * 3600) -> None:
         """Like send(), but at most once per `every` seconds for each key."""
@@ -69,7 +73,17 @@ class Telegram:
                 rows = [[{"text": label, "callback_data": data} for label, data in row]
                         for row in getattr(first, "buttons", ())]
                 extra = {"reply_markup": {"inline_keyboard": rows}} if rows else {}
-                reply = self.call("sendMessage", chat_id=self.chat_id, text=str(first), **extra)
+                if getattr(first, "edit", None):
+                    reply = self.call("editMessageText", chat_id=self.chat_id, message_id=first.edit,
+                                      text=str(first), **extra)
+                    if not reply.get("ok") and int(reply.get("error_code") or 0) == 400:
+                        if "not modified" not in str(reply.get("description")):
+                            # Too old or gone: it is sent as a new message instead.
+                            self.outbox[0] = Message(str(first), first.buttons)
+                            continue
+                        reply = {"ok": True}  # it already says this
+                else:
+                    reply = self.call("sendMessage", chat_id=self.chat_id, text=str(first), **extra)
                 ok, why = reply.get("ok"), reply.get("description")
                 code = int(reply.get("error_code") or 0)
                 wait = float((reply.get("parameters") or {}).get("retry_after") or 60)

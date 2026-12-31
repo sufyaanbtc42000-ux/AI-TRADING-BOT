@@ -57,7 +57,16 @@ class Mt5Config:
     risk_moderate: float
     risk_sniper: float
     risk_ema: float
+    risk_swing: float
+    size: float
     max_open_risk: float
+    max_trade_risk: float
+    gold_lots: float
+    gold_lots_strong: float
+    trail_always: bool
+    trail_tight: bool
+    demo_preset: str
+    news_minutes: int
     max_spread: float
     cooldown_losses: int
     cooldown_hours: int
@@ -135,10 +144,12 @@ def _check_types(section) -> None:
             ok = isinstance(value, list) and all(isinstance(item, str) for item in value)
         elif field.type is float:
             ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        elif field.type is bool:
+            ok = isinstance(value, bool)
         else:
             ok = isinstance(value, field.type) and not isinstance(value, bool)
         if not dataclasses.is_dataclass(value) and not ok:
-            kind = {int: "a whole number", float: "a number", str: "text in quotes"}
+            kind = {int: "a whole number", float: "a number", str: "text in quotes", bool: "true or false"}
             wanted = kind.get(field.type, "a list of pairs in quotes")
             raise ConfigError(f"{field.name} must be {wanted}, not {value!r}")
 
@@ -182,9 +193,14 @@ def validate(cfg: Config) -> None:
     need(bool(m.gold) and len(set(m.crypto)) == len(m.crypto), "mt5: gold is empty or crypto has duplicates")
     need(0 <= m.movers <= 10, "mt5: movers must be between 0 and 10")
     need(m.poll_seconds >= 5, "mt5: poll_seconds must be at least 5")
-    for risk in (m.risk_nitro, m.risk_moderate, m.risk_sniper, m.risk_ema):
+    for risk in (m.risk_nitro, m.risk_moderate, m.risk_sniper, m.risk_ema, m.risk_swing):
         need(0 < risk <= 0.05, "mt5: each risk must be between 0 and 0.05")
+    need(0.1 <= m.size <= 10, "mt5: size must be between 0.1 and 10")
     need(0 < m.max_open_risk <= 0.5, "mt5: max_open_risk must be between 0 and 0.5")
+    need(0 < m.max_trade_risk <= 0.2, "mt5: max_trade_risk must be between 0 and 0.2")
+    need(0 <= m.gold_lots <= 10 and 0 <= m.gold_lots_strong <= 10, "mt5: gold_lots must be between 0 (off) and 10")
+    need(m.demo_preset in ("", "aggressive"), 'mt5: demo_preset must be "aggressive" or ""')
+    need(0 <= m.news_minutes <= 240, "mt5: news_minutes must be between 0 (off) and 240")
     need(0 < m.max_spread < 1, "mt5: max_spread must be between 0 and 1")
     need(0 <= m.cooldown_losses <= 100, "mt5: cooldown_losses must be between 0 (off) and 100")
     need(1 <= m.cooldown_hours <= 720, "mt5: cooldown_hours must be between 1 and 720")

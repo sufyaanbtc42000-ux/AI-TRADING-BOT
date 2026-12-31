@@ -30,19 +30,20 @@ class FakeTerminal:
         self.price = {name: (100.0, 100.1) for name in self.names}
         self.open_positions, self.sent, self.answers, self.outcomes = [], [], [], {}
         self.down, self.login, self.server, self.connected = False, 7, "Broker-Demo", True
+        self.locked = self.contest = False
         self.past = []
         self.per_lot = 100.0  # one lot loses this per 1.0 of price
-        self.volume_min = 0.01
+        self.volume_min, self.volume_max = 0.01, 50.0
         self.running = None  # the candle that is still running, where a test cares how far it has come
 
     def account(self):
         if self.down:
             raise Mt5Error("Cannot reach MetaTrader 5")
         return Account(self.login, self.server, "USD", self.equity, self.equity, self.real,
-                       self.hedging, self.allowed, self.connected)
+                       self.hedging, self.allowed, self.connected, locked=self.locked, contest=self.contest)
 
     def symbols(self):
-        return [Symbol(n, True, self.volume_min, 0.01, 50.0, 2, 0.01, 10, 1) for n in self.names]
+        return [Symbol(n, True, self.volume_min, 0.01, self.volume_max, 2, 0.01, 10, 1) for n in self.names]
 
     def watch(self, symbol):
         pass
@@ -112,7 +113,10 @@ class FakeTerminal:
 
 
 class Rig:
-    def __init__(self, defaults, monkeypatch):
+    def __init__(self, defaults, monkeypatch, shipped=False):
+        if not shipped:  # how the bot works is tested with these two, whatever config.default.toml gives them today
+            plain = dataclasses.replace(defaults.mt5, demo_preset="", risk_nitro=0.02)
+            defaults = dataclasses.replace(defaults, mt5=plain)
         self.cfg = defaults
         self.terminal = FakeTerminal()
         self.telegram = Telegram("t", CHAT)
@@ -124,6 +128,8 @@ class Rig:
         self.bot = Mt5Bot(defaults, Store(":memory:", 0.0), self.terminal, self.telegram)
         self.plans = {}  # style name -> Setup, for the newest candle
         monkeypatch.setattr(mt5_module, "setup", lambda style, _bars: self.plans.get(style.name))
+        # The single candle that this rig hands out stands for a whole history.
+        monkeypatch.setattr(mt5_module, "enough", lambda style, bars: len(bars) == 1 or styles.enough(style, bars))
         self.exits = {}
         monkeypatch.setattr(mt5_module, "leave", lambda style, _b, _side, held: self.exits.get(style.name, ""))
         self.candle = 0
@@ -170,6 +176,11 @@ def test_nitro_follows_a_breakout_in_either_direction():
     inside = flat()
     inside[-1] = [inside[-1][0], 100, 101, 100, 100.9]  # not beyond the earlier highs
     assert setup(NITRO, inside) is None
+    # Not before there are as many candles as the averages need to settle.
+    few = flat(600)
+    few[-1] = [few[-1][0], 100, 104, 100, 103.5]
+    assert setup(NITRO, few).side == 1 and setup(NITRO, few[1:]) is None
+    assert [styles.needed(s) for s in (NITRO, MODERATE, SNIPER, styles.EMA, styles.SWING)] == [600, 600, 600, 2500, 600]
 
 
 def trend(n, start, per_bar):
@@ -341,8 +352,8 @@ def test_daily_loss_limit_and_drawdown_halt(rig):
     assert rig.opened() and rig.bot.store.get("halted") == ""
 
 
-def test_open_risk_is_capped_across_all_trades(rig, defaults):
-    rig.bot.m = dataclasses.replace(defaults.mt5, max_open_risk=0.03)
+def test_open_risk_is_capped_across_all_trades(rig):
+    rig.bot.m = dataclasses.replace(rig.cfg.mt5, max_open_risk=0.03)
     rig.plans = {"nitro": Setup(1, 2.0, 0)}
     rig.tick()
     volumes = [s[3] for s in rig.opened()]
@@ -661,7 +672,10 @@ def test_ordinary_chat_is_not_a_command(rig):
     rig.type("pause")
     rig.type("resume the film later")
     rig.tick()
-    assert rig.bot.store.get("halted") == "" and not any("Commands:" in s for s in rig.said)
+    assert rig.bot.store.get("halted") == mt5_module.PAUSED and not any("Commands:" in s for s in rig.said)
+    rig.type("resume")
+    rig.tick()
+    assert rig.bot.store.get("halted") == ""
 
 
 def test_a_lost_connection_is_not_blamed_on_the_algo_trading_button(rig, monkeypatch):
@@ -675,6 +689,9 @@ def test_a_lost_connection_is_not_blamed_on_the_algo_trading_button(rig, monkeyp
         clock[0] += 200
         rig.tick()
     assert sum("no connection to the broker for 5 minutes" in s for s in rig.said) == 1 and rig.opened() == []
+    # It says where to look, and what to do when the broker no longer takes the account.
+    told = next(s for s in rig.said if "no connection to the broker for 5 minutes" in s)
+    assert '"No connection"' in told and '"Invalid account"' in told and "File, Login to Trade Account" in told
     rig.terminal.connected = True
     rig.tick()
     assert sum("connected to the broker again, after 10 minutes" in s for s in rig.said) == 1
@@ -798,7 +815,62 @@ def test_status_does_not_say_looking_where_a_style_cannot_trade(rig):
     assert f"MODERATE (1h candles): not on {GOLD} (another trade is open there)" in rig.bot.status()
     rig.terminal.allowed = False
     rig.tick(new_candle=False)
-    assert "SNIPER (4h candles): not looking: MetaTrader does not let the bot trade" in rig.bot.status()
+    assert 'SNIPER (4h candles): not looking: the "Algo Trading" button in MetaTrader is off' in rig.bot.status()
+    rig.terminal.allowed, rig.terminal.connected = True, False
+    rig.tick(new_candle=False)
+    assert "SNIPER (4h candles): not looking: MetaTrader has no connection to the broker" in rig.bot.status()
+    rig.terminal.allowed = False  # both: the connection comes first, as nothing else can be put right without it
+    rig.tick(new_candle=False)
+    assert "SNIPER (4h candles): not looking: MetaTrader has no connection to the broker" in rig.bot.status()
+
+
+def test_an_account_that_no_program_may_trade_on_is_told_from_the_button(rig):
+    rig.bot.store.set(**{"off:crypto": "1"})
+    rig.tick()
+    assert cli.algo_button(rig.terminal.account()) == "on"  # what mt5-check prints
+    rig.terminal.allowed = False
+    assert cli.algo_button(rig.terminal.account()) == "OFF - turn it on in MetaTrader 5"
+    rig.terminal.locked = True
+    assert cli.algo_button(rig.terminal.account()).startswith("on, but no program may trade on this account (a read")
+    rig.terminal.allowed, rig.terminal.locked = True, False
+    button = ('MetaTrader 5 does not let the bot trade. Turn on the "Algo Trading" button in its toolbar. Open '
+              "trades keep their stop-loss.")
+    locked = ('MetaTrader 5 does not let the bot trade on this account, although its "Algo Trading" button is on. '
+              "It may be signed in with the read-only (investor) password, or the broker may not allow programs to "
+              "trade there. Open trades keep their stop-loss.")
+    rig.terminal.allowed, rig.terminal.locked = False, True  # the button is on, and the account says no
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert rig.opened() == [] and rig.said[-1] == locked
+    assert "SNIPER (4h candles): not looking: no program may trade on this account" in rig.bot.status()
+    why = rig.bot.command("/why")
+    assert "1 setup: no program may trade on this account (1)" in why and 'Turn on the "Algo Trading" button' not in why
+    assert 'The "Algo Trading" button is on, and still MetaTrader lets no program trade on this account.' in why
+    rig.terminal.locked = False  # now it is the button: that is news, although the other was said a moment ago
+    rig.tick()
+    assert rig.opened() == [] and rig.said[-1] == button
+    why = rig.bot.command("/why")
+    assert "2 setups: no program may trade on this account (1), MetaTrader did not let the bot trade (1)" in why
+    assert 'Turn on the "Algo Trading" button in MetaTrader 5.' in why
+    rig.tick()
+    rig.terminal.locked = True
+    rig.tick()
+    assert [s for s in rig.said if s in (button, locked)] == [locked, button]  # each of them once
+    rig.terminal.allowed, rig.terminal.locked = True, False  # once it may trade again, either is news again
+    rig.plans = {}
+    rig.tick()
+    rig.terminal.allowed, rig.terminal.locked = False, True
+    rig.tick()
+    assert [s for s in rig.said if s in (button, locked)] == [locked, button, locked]
+    # A setup that came while the line to the broker was down is counted as that, with its own advice.
+    rig.terminal.allowed, rig.terminal.locked, rig.terminal.connected = True, False, False
+    rig.bot.command("/why new")
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    why = rig.bot.command("/why")
+    assert rig.opened() == [] and "1 setup: MetaTrader had no connection to the broker (1)" in why
+    assert "The line to the broker was down when the setup came." in why
+    assert "Algo Trading" not in why.split("Right now:")[0]
 
 
 def test_small_breaches_of_the_entry_rules_are_asked_about(rig):

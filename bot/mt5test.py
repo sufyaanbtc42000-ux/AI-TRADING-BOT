@@ -23,14 +23,15 @@ from .terminal import Costs, Mt5Error
 
 log = logging.getLogger(__name__)
 
-SECONDS = {"15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
-HIGHER = {"15m": "1h", "1h": "4h", "4h": "1d"}  # the longer candles that show each style's trend
+SECONDS = {"15m": 900, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
+HIGHER = {"15m": "1h", "1h": "4h", "4h": "1d", "1d": "1w"}  # the longer candles that show each style's trend
 HIGHER_BARS = 300
 MOVERS = "the biggest movers"  # the lessons take all coins together: the bot picks them by movement
 MOVERS_SECONDS = 4 * 3600
 LATE_ENTRY = 0.5  # no entry once the price has run this share of the stop distance already
-VERSION = 2  # of the saved lessons: raise it when their form or the styles' rules change
+VERSION = 4  # of the saved lessons: raise it when their form or the styles' rules change
 SLIPPAGE = 1.5  # what a round trip costs, in spreads
+SLIGHT = 0.1  # a result within this share of what the trade risked is neither a loss to rest after nor a win
 
 
 # Rules that the bot and the test share -----------------------------------------
@@ -44,12 +45,31 @@ def longer_trend(closes: list[float]) -> int:
     return (closes[-1] > average) - (closes[-1] < average)
 
 
-def trailed(side: int, entry: float, stop: float, best: float, sl: float) -> float:
-    """Where a trailing stop belongs: one stop distance behind the best price, from the
-    moment the trade was that far ahead. Never further away than it is."""
-    if (best - entry) * side < stop:
+@dataclass(frozen=True)
+class Lock:
+    """How a stop-loss follows a trade that is ahead. `even` and `since` are shares of the
+    trade's first stop distance."""
+
+    even: float  # this far ahead, the stop goes to the entry price
+    since: float  # this far ahead, it keeps a share of the best profit so far
+    keep: float  # that share
+
+
+# Chosen on past candles: of the ways to follow that were tried, this one gave back least of
+# what the slower styles made. The tighter one is the owner's to choose, and cost more there.
+FAST = Lock(0.75, 1.0, 0.25)
+TIGHT = Lock(0.4, 0.4, 0.25)
+
+
+def trailed(side: int, entry: float, stop: float, best: float, sl: float, lock: Lock = FAST) -> float:
+    """Where a stop-loss that follows the price belongs once `best` was reached: at the entry
+    price, or further on where it keeps its share of the best profit. Never further away than
+    it is."""
+    ahead = (best - entry) * side
+    near = 1e-12 * abs(entry)  # a price that is there but for the rounding of a sum is there
+    if ahead < lock.even * stop - near:
         return sl
-    level = best - side * stop
+    level = entry + (lock.keep * (best - entry) if ahead >= lock.since * stop - near else 0.0)
     return max(sl, level) if side > 0 else min(sl, level)
 
 
@@ -105,7 +125,9 @@ def simulate(style: Style, bars: list[list[float]], higher: list[list[float]], c
             paid = costs.spread * SLIPPAGE - nights * (costs.long if side > 0 else costs.short)
             r = ((out - entry) * side - entry * paid) / stop
             done.append(Trade(int(bars[at][0]), int(end), r, against))
-            pos, losses = None, losses + 1 if r < 0 else 0
+            # A trade that ended at about nothing, as most do behind a stop at the entry price, is
+            # neither a loss to rest after nor a win.
+            pos, losses = None, losses if abs(r) < SLIGHT else losses + 1 if r < 0 else 0
             if rules.cooldown_losses and losses >= rules.cooldown_losses:
                 losses, rested = 0, after[0] + rules.cooldown_hours * 3600
             if end == after[0]:
@@ -159,7 +181,7 @@ def timetable(hourly: dict[str, list[list[float]]], most: int) -> dict[int, list
 
 # On the broker's own candles ---------------------------------------------------
 
-COUNTS = {"15m": 20000, "1h": 24000, "4h": 6000, "1d": 1500}
+COUNTS = {"15m": 20000, "1h": 24000, "4h": 6000, "1d": 3000, "1w": 900}
 LEAST = 0.25  # with less than this share of the candles, a result would be luck
 PAUSE = 5.0  # seconds between looks while MetaTrader fetches history
 QUIET, LOOKS = 12, 180  # looks without anything new before that is taken as all, and looks at most
@@ -239,6 +261,7 @@ def study(bot, say=print) -> dict:
         places = {name: [name] for name in own} | ({MOVERS: coins} if coins and not style.only else {})
         for place, members in places.items():
             begin, fit = min(picks, default=math.inf) if place == MOVERS else 0, {}
+            short = ""  # the longer candles that show the trend, where it is they that are too few
             for name in members:
                 bars = candles[name, tf]
                 tested = len(bars) - max(style.bars, bisect_left(bars, [begin]))
@@ -246,9 +269,13 @@ def study(bot, say=print) -> dict:
                     fit[name] = tested
                 else:
                     missing[f"{style.name}:{name}"] = "MetaTrader gave too few candles" + hint
+                    if tested > 0 and name in costs:
+                        short = (f"MetaTrader gave {len(candles[name, longer]):,} of the {HIGHER_BARS} {longer} "
+                                 "candles that show the longer trend") + hint
             got, asked = sum(fit.values()), (COUNTS[tf] - style.bars) * len(members)
             if len(fit) * 2 < len(members) or got < asked * LEAST:
-                missing[f"{style.name}:{place}"] = f"MetaTrader gave {got:,} of {asked:,} candles" + hint
+                few = f"MetaTrader gave {got:,} of {asked:,} candles" + hint
+                missing[f"{style.name}:{place}"] = short if short and len(members) == 1 else few
                 continue
             plain, trail = [], []
             for name in fit:

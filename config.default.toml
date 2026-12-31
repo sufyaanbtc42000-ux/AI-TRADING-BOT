@@ -49,12 +49,45 @@ gold = "XAUUSD"
 crypto = ["BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD", "BCHUSD", "ADAUSD", "DOGEUSD", "LINKUSD", "DOTUSD"]
 movers = 3
 poll_seconds = 15
-# Share of the account that one trade loses if its stop-loss is hit, per style.
-risk_nitro = 0.02
+# Share of the account that one trade loses if its stop-loss is hit, per style. The fast style has
+# lost money in every test so far, so it gets no more than the others.
+risk_nitro = 0.01
 risk_moderate = 0.01
 risk_sniper = 0.005
 risk_ema = 0.01
+risk_swing = 0.01
+size = 1.0                # every share above is multiplied by this: with 3, each trade is three times as big
+max_trade_risk = 0.05     # no single trade may lose more than this share of the account, whatever its size
 max_open_risk = 0.06      # no new trade while the open ones could lose more than this together
+# Gold with a size you choose instead of a share of the account: 0.10 is a tenth of a lot, 10 ounces.
+# It counts in full for a style where the backtest on your broker's prices shows that the style made
+# money on gold. The others trade what their share of the account gives, or the broker's smallest size,
+# and never more than this. The bigger size is for a strong case: a style that made money, trading with
+# the longer trend. Both are cut to what max_trade_risk allows. 0 sizes gold like everything else.
+gold_lots = 0.0
+gold_lots_strong = 0.0    # 0 for the same size as gold_lots
+# A stop-loss that follows the price on every trade (swing's apart), at every look at the price,
+# instead of only where the backtest says that it pays: to the entry price once a trade is ahead by
+# three quarters of its first stop distance, and from the whole distance on it keeps a quarter of
+# the best profit so far.
+trail_always = false
+# Where a stop-loss follows the price, it then does so from four tenths of the distance on, keeping
+# a quarter of the best profit. It changes how a stop follows, not which trades are followed: a
+# trade whose stop does not follow stays as it is. On past prices it cost the slower styles most
+# of what they made.
+trail_tight = false
+# The seven settings from size down to here, and daily_loss_limit and max_drawdown under [risk], can
+# also be changed from Telegram while the bot runs: /settings
+# On a demo account the bot starts with the "Aggressive gold" settings by itself: gold in 0.10 lots
+# (0.15 for a strong case), every other trade three times its share (size 3), one trade may lose 5%,
+# all open trades 15%, a stop for the day after 10%, a halt after a 30% fall, and a trailing stop on
+# every trade. It does so once, when it first meets an account, and "As in config.toml" under
+# /settings takes it back. "" starts a demo account that the bot has not met yet like a real one,
+# which never gets these without your yes on Telegram.
+demo_preset = "aggressive"
+# No new trade from this many minutes before to as many after news that moves the dollar a lot
+# (rate decisions, inflation, jobs). 0 switches that off.
+news_minutes = 30
 max_spread = 0.2          # skip a trade whose spread is more than this share of its stop distance
 # After this many losses in a row on one symbol, a style leaves that symbol alone for a while.
 cooldown_losses = 3       # 0 switches this off

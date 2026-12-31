@@ -442,9 +442,11 @@ def mt5_bot(cfg: config.Config, telegram: Telegram):
     from .mt5 import Mt5Bot
     from .terminal import Terminal
 
+    from .news import News
+
     folder = config.ROOT / "data"
     folder.mkdir(exist_ok=True)
-    return Mt5Bot(cfg, Store(folder / "mt5.db", 0.0), Terminal(), telegram, mt5_study())
+    return Mt5Bot(cfg, Store(folder / "mt5.db", 0.0), Terminal(), telegram, mt5_study(), News(folder / "calendar.json"))
 
 
 def mt5_account(bot) -> str:
@@ -457,7 +459,8 @@ def mt5_account(bot) -> str:
             "MetaTrader 5 is signed in to a REAL account. Try a demo account first. To trade "
             "real money, put I_ACCEPT_LIVE_TRADING_RISK=yes in .env."
         )
-    return f"{kind} account {account.login} on {account.server}, equity {account.equity:,.2f} {account.currency}"
+    credit = f", of which {account.credit:,.2f} is the broker's credit" if account.credit > 0 else ""
+    return f"{kind} account {account.login} on {account.server}, equity {account.equity:,.2f} {account.currency}{credit}"
 
 
 def cmd_mt5(cfg: config.Config, _args) -> None:
@@ -482,7 +485,7 @@ def cmd_mt5(cfg: config.Config, _args) -> None:
                 telegram.send_once("start", f"Bot cannot start, still trying: {str(e)[:300]}")
                 telegram.flush()
                 time.sleep(30)
-        telegram.send(f"Bot started on your {signed_in}\nSend /help for the commands.")
+        telegram.send(f"Bot started on your {signed_in}\nSend /menu for buttons, or /help for every command.")
         bot.run()
     except Mt5Error as e:
         raise config.ConfigError(str(e)) from e
@@ -493,6 +496,15 @@ def cmd_mt5(cfg: config.Config, _args) -> None:
         lock.close()
 
 
+def algo_button(account) -> str:
+    """Whether MetaTrader lets the bot trade, and if not, what to look at."""
+    if account.trade_allowed:
+        return "on"
+    if account.locked:
+        return "on, but no program may trade on this account (a read-only password, or the broker does not allow it)"
+    return "OFF - turn it on in MetaTrader 5"
+
+
 def cmd_mt5_check(cfg: config.Config, _args) -> None:
     from .terminal import Mt5Error
 
@@ -500,7 +512,7 @@ def cmd_mt5_check(cfg: config.Config, _args) -> None:
         bot = mt5_bot(cfg, Telegram.from_env("[MT5] "))
         print("Account:", mt5_account(bot))
         account = bot.terminal.account()
-        print("Algo Trading button:", "on" if account.trade_allowed else "OFF - turn it on in MetaTrader 5")
+        print("Algo Trading button:", algo_button(account))
         kind = "several positions per symbol" if account.hedging else "one position per symbol"
         print(f"Account type: {kind}" + ("" if account.hedging else " (the styles cannot overlap on a symbol)"))
         bot._find_symbols()
