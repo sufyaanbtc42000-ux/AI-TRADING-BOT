@@ -233,15 +233,18 @@ for a yes first, also when it is "As in config.toml" that raises it. Press the b
 that question, or send `yes` as your next message within ten minutes. A plain `yes` or `no`
 is never taken for a trade while such a question is less than ten minutes old and has no
 answer, whatever else you send in between, nor as the first thing you send after it, however
-late: a trade is answered with its own buttons, or with its number, as in `yes 3`. The button
-under such a question counts for ten minutes as well, and for the account it was asked
-about: it changes nothing once MetaTrader is signed in to another. A yes, pressed or typed,
-also counts only for the question as it was asked: once a setting, a switch (`/on`, `/off`)
-or `config.toml` has changed since, or going back to `config.toml` would by now raise
-something that the question did not list, the yes no longer counts, and the bot asks again
-with the numbers as they stand, where the change still needs a yes. Going back to gold sized
-by risk asks too, when that would be a bigger trade than the size you chose, for a usual
-case or for a strong one.
+late: a trade is answered with its own buttons, or with its number, as in `yes 3`. The same
+goes for a plain `yes` or `no` that is the first thing you send after a change to a setting
+that asked nothing. The button under such a question counts for ten minutes as well, and for
+the account it was asked about: it changes nothing once MetaTrader is signed in to another.
+A yes, pressed or typed, also counts only for the question as it was asked: once a setting,
+a switch (`/on`, `/off`) or `config.toml` is no longer as it was then, or going back to
+`config.toml` would by now raise something that the question did not list, the yes no longer
+counts, and the bot asks again with the numbers as they stand, where the change still needs
+a yes. A typed `yes` counts only when it was sent after the question: one that reaches the
+bot together with the message that made it ask is no answer, and the question waits for
+another. Going back to gold sized by risk asks too, when that would be a bigger trade than
+the size you chose, for a usual case or for a strong one.
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
@@ -448,6 +451,15 @@ for the MetaTrader 5 bot (in PowerShell: `.\update.bat` and `.\start-mt5.bat`). 
 latest code from the `main` branch on GitHub. Your
 `.env`, `config.toml`, `data/` and `logs/` are not touched. New settings appear in
 `config.default.toml`: copy any you want to change into your `config.toml`.
+
+A line that your `config.toml` already has keeps its value, also where an update changes
+that setting in `config.default.toml`. One such change so far: the fast style's share of the
+account, `risk_nitro` under `[mt5]`, went from 0.02 to 0.01, because that style lost money in
+every test. A `config.toml` made before that still says 0.02 until you change the line.
+
+The `swing` style came with an update. On a demo account that the bot already traded on it
+is on like the others, and the bot says so when it first starts after that update. On such a
+real account it starts switched off: `/on swing` switches it on.
 
 To check the code yourself, run `.venv\Scripts\python -m pytest`. The tests use
 a simulated exchange and never touch your keys or the internet.

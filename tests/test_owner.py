@@ -3028,3 +3028,147 @@ def test_the_credit_is_read_from_metatrader(monkeypatch):
         monkeypatch.setitem(sys.modules, "MetaTrader5", metatrader(**more))
         account = Terminal().account()
         assert account.credit == credit and account.equity == 5000.0 and account.hedging and not account.real
+
+
+def test_a_yes_sent_before_its_question_could_be_read_is_no_answer_to_it(rig, monkeypatch):
+    """Messages that the bot reads together were all sent before it answered the first of
+    them. A question that one of them makes it ask takes no yes from the rest."""
+    def together(*sent):
+        before = len(rig.said)
+        for text in sent:
+            press(rig, text) if text.startswith("~") else rig.type(text)
+        rig.tick(new_candle=False)
+        return rig.said[before:]
+
+    rig.tick()
+    assert mt5_module.EARLY == ("That yes was sent before my question, so it is no answer to it. To make the change, "
+                                "press the button under the question, or send yes again.")
+    said = together("/set max_trade_risk 10%", "yes", "/yes")
+    assert said[0].endswith("Change it?") and said[1:] == [mt5_module.EARLY] * 2 and rig.bot.s.changed() == {}
+    assert rig.bot.pending[1] == "/" + marked(rig, "set max_trade_risk 0.1 yes")  # the question still stands
+    assert say(rig, "yes")[0].startswith("Most one trade may lose is now: 10%.")  # and a yes sent after it counts
+    # A yes that is out of date makes the bot ask anew. A second one sent along with it has not seen
+    # the new question, and neither has one sent along with a press of the old button.
+    asked = say(rig, "/set max_trade_risk 20%")[0]
+    monkeypatch.setattr(mt5_module, "minute", lambda: MINUTE + 11)
+    for first in ("yes", asked.buttons[0][0][1]):
+        said = together(first, "yes")
+        assert said[0].startswith(mt5_module.OLD + "Most one trade may lose: from 10% to 20%"), first
+        assert said[1:] == [mt5_module.EARLY] and rig.bot.s.get("max_trade_risk") == 0.1, first
+        assert rig.bot.pending[1] == "/" + marked(rig, "set max_trade_risk 0.2 yes")
+    # Once another message has closed the question, a yes sent along is for nothing, as ever.
+    said = together(asked.buttons[0][0][1], "/sizes", "yes")
+    assert said[2:] == [CLOSED] and rig.bot.s.get("max_trade_risk") == 0.1
+    # A no closes the question whenever it was sent.
+    said = together(asked.buttons[0][0][1], "no")
+    assert said[1].startswith("Nothing was changed.") and rig.bot.pending == mt5_module.OVER
+    # With a question about a trade open as well, such a yes is for neither.
+    rig.plans = {"swing": Setup(1, 2.0, 0, "nearly")}
+    rig.tick()
+    rig.plans = {}
+    said = together("/set max_trade_risk 20%", "yes")
+    assert said[1:] == ["Which one? For the setting, press the button under it." + TRADE.format("yes")]
+    assert rig.opened() == [] and rig.bot.s.get("max_trade_risk") == 0.1
+    # A question that was there to be read before takes a yes that comes with other messages.
+    said = together("yes 1", "/set max_trade_risk 20%")
+    assert said[-2] == f"Taking it: swing {GOLD}." and said[-1].endswith("Change it?")
+    said = together("yes", "yes")
+    assert said[0].startswith("Most one trade may lose is now: 20%.") and said[1:] == [CLOSED]
+
+
+def test_a_yes_that_does_not_count_leaves_no_other_yes_behind(rig):
+    """Where the yes under a question is out of date, the change is asked about anew: whatever
+    else stands after its value."""
+    rig.tick()
+    tag = rig.bot._tag()
+    for data, why, asks in (
+            (f"~set max_trade_risk 0.2 yes yes {tag}", mt5_module.OLD, "Most one trade may lose: from 5% to 20%"),
+            (f"~set max_trade_risk 0.2 yes yes {tag}0000{MINUTE:x}", mt5_module.AGAIN, "Most one trade may lose: from"),
+            (f"~mode aggressive yes yes {tag}0000", mt5_module.OLD, "Aggressive gold would set:"),
+            (f"~mode aggressive yes yes {tag}0000{MINUTE:x}", mt5_module.AGAIN, "Aggressive gold would set:")):
+        press(rig, data)
+        rig.tick(new_candle=False)
+        assert rig.said[-1].startswith(why + asks) and rig.bot.s.changed() == {}, data
+        assert rig.bot.pending[1].startswith("/" + data[1:].split(" yes")[0] + " yes @"), data
+
+
+def test_a_yes_after_a_change_that_asked_nothing_is_for_no_trade(rig):
+    """Lowering a setting, or going back to config.toml where that raises nothing, is done
+    without a question. The owner who sends yes on top of it meant the setting."""
+    rig.plans = {"swing": Setup(1, 2.0, 0, "nearly")}
+    rig.tick()
+    rig.plans = {}
+    for text, done in (("/set trail_always on", "Trailing stop on every trade is now: on."),
+                       ("/mode config", "All settings are as in config.toml again."),
+                       ("/set max_trade_risk 1%", "Most one trade may lose is now: 1%."),
+                       ("/set size lots", "Size of every trade was not changed:"),
+                       ("/mode quiet", "Settings. Press one to change it.")):
+        assert say(rig, text)[0].startswith(done) and rig.bot.pending == mt5_module.OVER, text
+        assert say(rig, "yes") == [CLOSED + TRADE.format("yes")] and say(rig, "no") == [CLOSED + TRADE.format("no")]
+        assert rig.opened() == [] and list(rig.bot.questions) == [1], text
+    # Looking at the settings changes nothing and asks nothing: a yes after it is for the trade.
+    for text in ("/set", "/set size", "/mode", "/settings"):
+        say(rig, text)
+        assert rig.bot.pending is None, text
+    assert say(rig, "yes")[-1] == f"Taking it: swing {GOLD}."
+
+
+def test_an_update_tells_of_the_style_it_adds_and_real_money_waits_for_its_owner(defaults, monkeypatch, tmp_path):
+    def new(rig):
+        return [s for s in rig.said if s.startswith("New in this version")]
+
+    monkeypatch.setenv("I_ACCEPT_LIVE_TRADING_RISK", "yes")
+    about = "New in this version: SWING, the long view: trend following on daily candles, held for weeks, on BTC and gold only. "
+    # A demo account that the version before this one traded on, which had four styles.
+    rig = Rig(defaults, monkeypatch, shipped=True)
+    rig.bot.store.set(account="7@Broker-Demo")
+    rig.tick()
+    rig.tick()
+    assert new(rig) == [about + "It is on like the other styles, and /off swing switches it off."]
+    assert not rig.bot.off("swing") and "starts with the Aggressive gold settings" in rig.said[rig.said.index(new(rig)[0]) - 1]
+    again = Mt5Bot(rig.cfg, rig.bot.store, rig.terminal, rig.telegram)
+    again.tick()
+    rig.terminal.login = 8  # and no such message on an account that the bot meets for the first time
+    again.tick()
+    assert len(new(rig)) == 1 and not again.off("swing")
+    # Real money is not traded by a style that its owner has not heard of: there it waits to be switched on.
+    real = Rig(defaults, monkeypatch, shipped=True)
+    real.terminal.real = True
+    real.bot.store.set(account="7@Broker-Demo")
+    teach(real, tmp_path, swing=lesson(GOOD))
+    real.plans = {"swing": Setup(1, 2.0, 0.0)}
+    real.tick()
+    real.tick()
+    assert new(real) == [about + "On this real account it starts switched off, and /on swing switches it on."]
+    assert real.bot.off("swing") and real.opened() == [] and real.bot.s.changed() == {}
+    assert "Styles: nitro on, moderate on, sniper on, ema on, swing OFF" in real.bot.status()
+    real.bot.command("/on swing")
+    real.tick()
+    assert [s[1] for s in real.opened()] == [GOLD] and len(new(real)) == 1
+    # A real account that the bot meets for the first time has all five, as the README describes them.
+    first = Rig(defaults, monkeypatch, shipped=True)
+    first.terminal.real = True
+    first.tick()
+    assert new(first) == [] and not first.bot.off("swing")
+
+
+def test_a_trailing_stop_that_the_switch_keeps_off_is_said_where_one_is_set(defaults, monkeypatch):
+    off = " Trailing stops are switched off (/off trail), so no stop-loss follows the price until you send /on trail."
+    rig = Rig(defaults, monkeypatch, shipped=True)
+    rig.bot.store.set(**{"off:trail": "1"})
+    rig.tick()
+    told = [s for s in rig.said if "starts with the Aggressive gold settings" in s]
+    assert len(told) == 1 and "trailing stop on every trade on." in told[0] and off + " No real money is at risk here." in told[0]
+    assert rig.bot.command("/set trail_tight on").startswith("Tighter trailing stop is now: on." + off + "\n")
+    assert rig.bot.command("/set trail_tight off").startswith("Tighter trailing stop is now: off.\n")
+    assert rig.bot.command("/set max_trade_risk 1%").startswith("Most one trade may lose is now: 1%.\n")
+    assert rig.bot.command("/set trail_always on").startswith("Trailing stop on every trade is now: on." + off + "\n")
+    rig.bot.command("/mode config yes")
+    assert rig.bot.command("/mode aggressive yes").startswith("Aggressive gold is on." + off + "\n")
+    rig.bot.command("/on trail")
+    assert rig.bot.command("/set trail_always on").startswith("Trailing stop on every trade is now: on.\n")
+    assert rig.bot.command("/mode aggressive yes").startswith("Aggressive gold is on.\n")
+    plain = Rig(defaults, monkeypatch, shipped=True)
+    plain.tick()
+    assert "Trailing stops are switched off" not in "".join(plain.said)
+

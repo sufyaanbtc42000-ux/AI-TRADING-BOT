@@ -47,6 +47,8 @@ CONFIRM = 600  # seconds for which a typed yes still answers what the bot asked 
 OVER = (0.0, "")  # such a question that is closed: a yes or no typed after it answers nothing
 AGAIN = "Something has changed since that question was asked, so here it is as it stands now.\n"
 OLD = f"That question was asked more than {CONFIRM // 60} minutes ago, so here it is as it stands now.\n"
+EARLY = ("That yes was sent before my question, so it is no answer to it. To make the change, press the button "
+         "under the question, or send yes again.")
 ASKED = "put to you as a question"
 OFFLINE_THEN = "MetaTrader had no connection to the broker"
 LOCKED = "no program may trade on this account"
@@ -365,8 +367,9 @@ class Mt5Bot:
             if self._start_study(account.server) and account.server not in self.study.known and not self.off("judge"):
                 until = "opens no trades" if self.off("ask") else "asks you before each trade"
                 self.telegram.send_once(
-                    f"untested:{account.server}", f"The styles have not been tested on the prices of {account.server} "
-                    f"yet. A test runs now in the background, for up to half an hour. Until it is done the bot {until}.",
+                    f"untested:{account.server}", "This version of the bot has not tested the styles on the prices of "
+                    f"{account.server} yet. A test runs now in the background, for up to half an hour. Until it is "
+                    f"done the bot {until}.",
                     24 * 3600,
                 )
 
@@ -431,11 +434,20 @@ class Mt5Bot:
                 self.telegram.send(Message(
                     "This is a demo account, so the bot starts with the Aggressive gold settings: "
                     + ", ".join(f"{SETTINGS[n].title.lower()} {self.s.show(n)}" for n in AGGRESSIVE)
-                    + f". {self._evidence()} No real "
+                    + f". {self._evidence()}{self._unfollowed()} No real "
                     'money is at risk here. "As in config.toml" under /settings takes all of it back. On a real '
                     "account the bot never raises anything by itself.",
                     [[("Settings", "settings"), ("What a gold trade would be now", "sizes")]],
                 ))
+            if before == name:
+                # An earlier version of this program traded on this account, with four styles. Real
+                # money is not traded by a style that its owner has not heard of.
+                if account.real:
+                    self.store.set(**{"off:swing": "1"})
+                self.telegram.send(
+                    f"New in this version: SWING, {SWING.about}. " + (
+                        "On this real account it starts switched off, and /on swing switches it on."
+                        if account.real else "It is on like the other styles, and /off swing switches it off."))
         accepted = os.getenv("I_ACCEPT_LIVE_TRADING_RISK", "").strip().lower() == "yes"
         self.blocked = "" if accepted or not account.real else "real account without your yes"
         if self.blocked:
@@ -567,6 +579,7 @@ class Mt5Bot:
         if first:  # what was typed while the bot was off is not carried out late
             self.offset = updates[-1]["update_id"] + 1 if updates else 0
             return
+        early = False  # whether a question about a setting has been asked while reading these messages
         for update in updates:
             self.offset = update["update_id"] + 1
             pressed = update.get("callback_query") or {}
@@ -593,7 +606,10 @@ class Mt5Bot:
                     continue
                 text = "/" + text  # the stroke may be left out
             try:
-                reply = self.command(text)
+                before = self.pending
+                reply = self.command(text, early)
+                # What else was read with this message was sent before the owner could see a question asked now.
+                early = early or bool(self.pending and self.pending[1] and self.pending != before)
                 if edit:
                     reply = Message(reply, getattr(reply, "buttons", None) or BACK, edit)
                 self.telegram.send(reply)
@@ -653,11 +669,12 @@ class Mt5Bot:
         asked, self.pending = self.pending, self.pending and (self.pending[0], "")
         return bool(asked and asked[1])
 
-    def _plain(self, asked: tuple[float, str], verb: str) -> str:
+    def _plain(self, asked: tuple[float, str], verb: str, early: bool = False) -> str:
         """A yes or no without a number, after a question about a setting. It is for that
         question or for nothing: never for a trade, which has its own buttons and numbers. It
         stays so while that question is less than ten minutes old and has no answer, and after
-        that until the owner sends another command."""
+        that until the owner sends another command. A yes that was `early`, sent before the
+        question could be read, is no answer to it: the question waits for another."""
         now = time.monotonic()
         trade = (" For a trade, press the button under its question, or send "
                  f"/{verb} and its number.") if any(q[0] > now for q in self.questions.values()) else ""
@@ -665,6 +682,9 @@ class Mt5Bot:
             if trade:
                 self.pending = asked
                 return "Which one? For the setting, press the button under it." + trade
+            if early and verb == "yes":
+                self.pending = asked
+                return EARLY
             reply = self.command(asked[1]) if verb == "yes" else self.panel("Nothing was changed.")
             if not (self.pending and self.pending[1]):  # unless the yes was out of date, and it was asked anew
                 self.pending = OVER
@@ -675,7 +695,9 @@ class Mt5Bot:
                     "To change it, start again from /settings." + trade)
         return "My question about that setting is closed, so this changes nothing." + trade
 
-    def command(self, text: str) -> str:
+    def command(self, text: str, early: bool = False) -> str:
+        """What the bot answers to a command, and does for it. `early` says that the message was
+        read together with an earlier one that made the bot ask about a setting."""
         words = text.strip().lstrip("/").split()
         if not words:
             self._gone_on()
@@ -699,14 +721,13 @@ class Mt5Bot:
                 # Asked too long ago, before another change, or by a version of this program that set
                 # other values: the question would read otherwise now, so its yes does not count. What
                 # needs no yes is done all the same, and what needs one is asked anew.
-                reply = self.change(names[:-1]) if verb == "set" else self.mode(names[:-1])
+                reply = self.change(names[:2]) if verb == "set" else self.mode(names[:1])
                 if self.pending and self.pending[1]:
                     return Message((OLD if old else AGAIN) + reply, reply.buttons)
                 self.pending = OVER
                 return reply
-        if (verb == "set" and names[2:] == ["yes"]) or (verb == "mode" and names[1:] == ["yes"]) or (
-                verb == "settings" and asked and asked[1]):
-            self.pending = OVER  # the answer to such a question: a yes or no typed on top of it is for nothing else
+        if verb == "settings" and asked and asked[1]:
+            self.pending = OVER  # the No under such a question: a yes or no typed on top of it is for nothing else
         if verb in ("menu", "start"):
             return Message("What would you like to see?", MENU)
         if verb == "status":
@@ -729,10 +750,13 @@ class Mt5Bot:
             return self.headlines()
         if verb == "settings":
             return self.panel()
-        if verb == "set":
-            return self.change(names)
-        if verb == "mode":
-            return self.mode(names)
+        if verb in ("set", "mode"):
+            reply = self.change(names) if verb == "set" else self.mode(names)
+            if len(names) > (verb == "set") and not (self.pending and self.pending[1]):
+                # /set NAME VALUE and /mode NAME try a change. Where that asked nothing, or was the
+                # answer to its question, a yes or no typed on top of it is for nothing, and for no trade.
+                self.pending = OVER
+            return reply
         if verb == "sizes":
             return Message(self.sizes(), [[("« Settings", "~settings")]])
         if verb == "be":
@@ -753,7 +777,7 @@ class Mt5Bot:
             return "The backtest is running in the background. The result follows, in up to half an hour."
         if verb in ("yes", "no") and self._fits(verb, names):
             if not names and asked:
-                return self._plain(asked, verb)
+                return self._plain(asked, verb, early)
             return self.answer(names[0] if names else "", verb == "yes")
         if verb == "pause":
             self.store.set(paused="1", halted=self.store.get("halted") or PAUSED)
@@ -893,7 +917,8 @@ class Mt5Bot:
                 "Yes, change it", f"set {s.name} {value:g} yes",
             )
         self.s.set(s.name, value)
-        return self.panel(f"{s.title} is now: {self.s.show(s.name)}.")
+        unfollowed = self._unfollowed() if value and s.name in ("trail_always", "trail_tight") else ""
+        return self.panel(f"{s.title} is now: {self.s.show(s.name)}.{unfollowed}")
 
     def mode(self, names: list[str]) -> str:
         """Several settings at once: "aggressive" for gold in fixed sizes with wider limits,
@@ -916,7 +941,6 @@ class Mt5Bot:
             return self.panel()
         if names[1:] != ["yes"]:
             if all(self.s.get(name) == value for name, value in AGGRESSIVE.items()):
-                self.pending = OVER  # nothing was asked: a yes typed next is for nothing, and for no trade
                 return Message(f"Aggressive gold is on already.\n{self.sizes()}", self.panel().buttons)
             a = self.account
             lines = ["Aggressive gold would set:"]
@@ -934,7 +958,7 @@ class Mt5Bot:
             return self._confirm("\n".join(lines), "Yes, switch it on", "mode aggressive yes")
         for name, value in AGGRESSIVE.items():
             self.s.set(name, value)
-        return Message(f"Aggressive gold is on.\n{self.sizes()}", self.panel().buttons)
+        return Message(f"Aggressive gold is on.{self._unfollowed()}\n{self.sizes()}", self.panel().buttons)
 
     def _proven(self, style: Style, symbol: str) -> bool:
         """Whether the size the owner chose for gold counts in full for this style: only where
@@ -944,6 +968,12 @@ class Mt5Bot:
             return True
         lesson = self._lesson(style, symbol)
         return lesson is not None and lesson.grade == "works"
+
+    def _unfollowed(self) -> str:
+        """What to add where a trailing stop is said to be on while the switch keeps every stop
+        where it is."""
+        return (" Trailing stops are switched off (/off trail), so no stop-loss follows the price until you "
+                "send /on trail.") if self.off("trail") else ""
 
     def _evidence(self) -> str:
         """Which styles a size chosen for gold counts for in full, as the switches stand."""

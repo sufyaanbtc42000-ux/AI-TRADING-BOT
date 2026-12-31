@@ -983,7 +983,7 @@ def test_a_broker_without_lessons_is_tested_at_once_and_trades_only_with_a_yes(r
     rig.tick()
     first = study.process
     assert first is not None and rig.opened() == []
-    assert any("not been tested on the prices of Broker-Demo" in s and "asks you before each trade" in s for s in rig.said)
+    assert any("has not tested the styles on the prices of Broker-Demo yet" in s and "asks you before each trade" in s for s in rig.said)
     assert "NITRO asks" in rig.said[-1] and f"Bear: not tested on {GOLD}" in rig.said[-1]
     first.wait()
     study.save(raw((f"nitro:{GOLD}", lesson(GOOD))))
@@ -1021,7 +1021,7 @@ def test_a_backtest_that_fails_is_tried_again_without_a_flood_of_messages(rig, t
         assert study.process is None and not study.due("Broker-Demo")
         now[0] += 3700
     assert sum("backtest did not finish" in s for s in rig.said) == 1
-    assert sum("not been tested on the prices" in s for s in rig.said) == 1
+    assert sum("has not tested the styles on the prices" in s for s in rig.said) == 1
     # The owner is told how it ended also when a test was running already.
     study.start("Broker-Demo")
     assert "already running" in rig.bot.command("/backtest")
