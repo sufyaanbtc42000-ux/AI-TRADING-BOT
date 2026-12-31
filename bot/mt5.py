@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from .config import Config
 from .judge import debate
@@ -45,6 +46,7 @@ STEP = 0.1  # a stop that follows at every look at the price moves on by this sh
 CONFIRM = 600  # seconds for which a typed yes still answers what the bot asked back about a setting
 OVER = (0.0, "")  # such a question that is closed: a yes or no typed after it answers nothing
 AGAIN = "Something has changed since that question was asked, so here it is as it stands now.\n"
+OLD = f"That question was asked more than {CONFIRM // 60} minutes ago, so here it is as it stands now.\n"
 ASKED = "put to you as a question"
 OFFLINE_THEN = "MetaTrader had no connection to the broker"
 LOCKED = "no program may trade on this account"
@@ -159,11 +161,17 @@ def stop_of(pos: Position) -> float:
 
 def exact(price: float, info: Symbol | None = None) -> str:
     """A price as its symbol has it: to the symbol's digits, without the zeros at the end. Six
-    digits, which is all that `g` alone shows, are the whole dollars of a price above 100,000."""
+    digits, which is all that `g` alone shows, are the whole dollars of a price above 100,000.
+    Without its symbol, ten digits, and written out: no power of ten."""
     if info is None:
-        return f"{price:.10g}"
+        return format(Decimal(f"{price:.10g}"), "f")
     text = f"{price:.{info.digits}f}"
     return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def minute() -> int:
+    """The minute it is, counted from 1970: the date on a question about a setting."""
+    return int(time.time() // 60)
 
 
 def counts(note: dict, first: list, side: int) -> bool:
@@ -615,24 +623,28 @@ class Mt5Bot:
 
     def _confirm(self, text: str, yes: str, command: str) -> Message:
         """Ask the owner back before a change that can lose more money. The button carries the
-        change itself, and a mark for the account and for the settings that the question was
-        asked about. A typed yes counts for it only while nothing else has been said since."""
-        self.pending = (time.monotonic() + CONFIRM, f"/{command}")
-        return Message(text, [[(yes, f"~{command} {self._tag()}{self._asked()}"), ("No", "~settings")]])
+        change itself, and a mark: for the account, for what the question was asked about, and
+        for the minute it was asked in. A typed yes stands for a press of that button, and
+        counts only while nothing else has been said since."""
+        marked = f"{command} {self._tag()}{self._asked(command)}{minute():x}"
+        self.pending = (time.monotonic() + CONFIRM, f"/{marked}")
+        return Message(text, [[(yes, f"~{marked}"), ("No", "~settings")]])
 
     def _tag(self) -> str:
         """A mark for the account, carried by the button under a question about a setting: a yes
         to what was asked on one account changes nothing on another."""
         return "@" + hashlib.blake2s((self.store.get("account") or "").encode(), digest_size=3).hexdigest()
 
-    def _asked(self) -> str:
+    def _asked(self, command: str) -> str:
         """A mark for what a question about a setting is asked about: the settings and the
-        switches as they are, what config.toml and Aggressive gold would make of them, and
-        whether a backtest is kept. The Yes button carries it after the mark for the account:
-        a yes counts for the question as it was asked."""
-        world = [[self.store.get(f"set:{name}") for name in SETTINGS], [self.s.default(name) for name in SETTINGS],
+        switches as they are, config.toml, what Aggressive gold sets, whether a backtest is
+        kept, and, for going back to config.toml, which settings that would raise as the account
+        and the prices stand: the question lists those. The Yes button carries it after the mark
+        for the account: a yes counts for the question as it was asked."""
+        back = {n: self.s.default(n) for n in self.s.changed()} if command.startswith("mode config") else {}
+        world = [[self.store.get(f"set:{name}") for name in SETTINGS], repr(self.m), repr(self.cfg.risk),
                  sorted(AGGRESSIVE.items()), sorted(name for name in self._switchable() if self.off(name)),
-                 bool(self.study)]
+                 bool(self.study), self._more(back)]
         return hashlib.blake2s(repr(world).encode(), digest_size=2).hexdigest()
 
     def _gone_on(self) -> bool:
@@ -654,7 +666,8 @@ class Mt5Bot:
                 self.pending = asked
                 return "Which one? For the setting, press the button under it." + trade
             reply = self.command(asked[1]) if verb == "yes" else self.panel("Nothing was changed.")
-            self.pending = OVER
+            if not (self.pending and self.pending[1]):  # unless the yes was out of date, and it was asked anew
+                self.pending = OVER
             return reply
         self.pending = (asked[0], "")
         if asked[1]:
@@ -676,14 +689,19 @@ class Mt5Bot:
         if verb in ("set", "mode") and names[-2:-1] == ["yes"] and names[-1].startswith("@"):
             mark = names.pop()
             if mark[:7] != self._tag():
+                self.pending = OVER  # a yes typed on top of that button is for nothing either
                 return self.panel("That button was under a question about another account, so nothing was changed.")
-            if mark[7:] != self._asked():
-                # Asked before another change, or by a version of this program that set other values:
-                # the question would read otherwise now, so its yes does not count. What needs no yes
-                # is done all the same, and what needs one is asked anew.
+            try:
+                old = abs(minute() - int(mark[11:], 16)) > CONFIRM // 60
+            except ValueError:
+                old = True  # from a version of this program that did not date its questions
+            if old or mark[7:11] != self._asked(" ".join([verb, *names])):
+                # Asked too long ago, before another change, or by a version of this program that set
+                # other values: the question would read otherwise now, so its yes does not count. What
+                # needs no yes is done all the same, and what needs one is asked anew.
                 reply = self.change(names[:-1]) if verb == "set" else self.mode(names[:-1])
                 if self.pending and self.pending[1]:
-                    return Message(AGAIN + reply, reply.buttons)
+                    return Message((OLD if old else AGAIN) + reply, reply.buttons)
                 self.pending = OVER
                 return reply
         if (verb == "set" and names[2:] == ["yes"]) or (verb == "mode" and names[1:] == ["yes"]) or (
@@ -898,6 +916,7 @@ class Mt5Bot:
             return self.panel()
         if names[1:] != ["yes"]:
             if all(self.s.get(name) == value for name, value in AGGRESSIVE.items()):
+                self.pending = OVER  # nothing was asked: a yes typed next is for nothing, and for no trade
                 return Message(f"Aggressive gold is on already.\n{self.sizes()}", self.panel().buttons)
             a = self.account
             lines = ["Aggressive gold would set:"]

@@ -234,12 +234,14 @@ that question, or send `yes` as your next message within ten minutes. A plain `y
 is never taken for a trade while such a question is less than ten minutes old and has no
 answer, whatever else you send in between, nor as the first thing you send after it, however
 late: a trade is answered with its own buttons, or with its number, as in `yes 3`. The button
-under such a question counts for the account it was asked about, and changes nothing once
-MetaTrader is signed in to another. It also counts only for the question as it was asked:
-once a setting or a switch (`/on`, `/off`) has changed since, by you or by an update of the
-bot, the old yes no longer counts, and the bot asks again with the numbers as they stand,
-where the change still needs a yes. Going back to gold sized by risk asks too, when that
-would be a bigger trade than the size you chose, for a usual case or for a strong one.
+under such a question counts for ten minutes as well, and for the account it was asked
+about: it changes nothing once MetaTrader is signed in to another. A yes, pressed or typed,
+also counts only for the question as it was asked: once a setting, a switch (`/on`, `/off`)
+or `config.toml` has changed since, or going back to `config.toml` would by now raise
+something that the question did not list, the yes no longer counts, and the bot asks again
+with the numbers as they stand, where the change still needs a yes. Going back to gold sized
+by risk asks too, when that would be a bigger trade than the size you chose, for a usual
+case or for a strong one.
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
