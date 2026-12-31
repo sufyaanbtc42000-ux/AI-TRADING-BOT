@@ -58,11 +58,13 @@ class Mt5Config:
     risk_sniper: float
     risk_ema: float
     risk_swing: float
+    size: float
     max_open_risk: float
     max_trade_risk: float
     gold_lots: float
     gold_lots_strong: float
     trail_always: bool
+    trail_tight: bool
     demo_preset: str
     news_minutes: int
     max_spread: float
@@ -193,6 +195,7 @@ def validate(cfg: Config) -> None:
     need(m.poll_seconds >= 5, "mt5: poll_seconds must be at least 5")
     for risk in (m.risk_nitro, m.risk_moderate, m.risk_sniper, m.risk_ema, m.risk_swing):
         need(0 < risk <= 0.05, "mt5: each risk must be between 0 and 0.05")
+    need(0.1 <= m.size <= 10, "mt5: size must be between 0.1 and 10")
     need(0 < m.max_open_risk <= 0.5, "mt5: max_open_risk must be between 0 and 0.5")
     need(0 < m.max_trade_risk <= 0.2, "mt5: max_trade_risk must be between 0 and 0.2")
     need(0 <= m.gold_lots <= 10 and 0 <= m.gold_lots_strong <= 10, "mt5: gold_lots must be between 0 (off) and 10")

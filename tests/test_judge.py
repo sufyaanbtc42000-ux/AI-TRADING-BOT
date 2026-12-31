@@ -12,7 +12,7 @@ from bot import __main__ as cli
 from bot import mt5 as mt5_module, mt5test, styles
 from bot.judge import Lesson, Record, debate
 from bot.mt5 import Mt5Bot, counts
-from bot.mt5test import MOVERS, Known, Study, Trade, longer_trend, record, simulate, timetable, trailed
+from bot.mt5test import MOVERS, TIGHT, Known, Study, Trade, longer_trend, record, simulate, timetable, trailed
 from bot.styles import MODERATE, NITRO, Setup
 from bot.telegram import Message, Telegram
 from bot.terminal import Answer, Closed, Costs, Mt5Error, Position, Terminal
@@ -206,10 +206,20 @@ def test_question_numbers_go_on_after_a_restart(rig):
 
 
 def test_the_trailing_stop_only_ever_comes_nearer():
-    assert trailed(1, 100, 2, 101.9, 98) == 98
-    assert trailed(1, 100, 2, 102, 98) == 100 and trailed(1, 100, 2, 107, 100) == 105
-    assert trailed(1, 100, 2, 103, 105) == 105
-    assert trailed(-1, 100, 2, 97, 102) == 99 and trailed(-1, 100, 2, 99, 102) == 102
+    # Three quarters of the stop distance ahead: to the entry price. The whole distance ahead:
+    # a quarter of the best profit is kept.
+    assert trailed(1, 100, 2, 101.25, 98) == 98 and trailed(1, 100, 2, 101.5, 98) == 100
+    assert trailed(1, 100, 2, 101.75, 98) == 100 and trailed(1, 100, 2, 102, 98) == 100.5
+    assert trailed(1, 100, 2, 107, 100) == 101.75
+    assert trailed(1, 100, 2, 103, 105) == 105 and trailed(1, 100, 2, 101.5, 100.5) == 100.5
+    assert trailed(-1, 100, 2, 97, 102) == 99.25 and trailed(-1, 100, 2, 99, 102) == 102
+    assert trailed(-1, 100, 2, 98.5, 102) == 100 and trailed(-1, 100, 2, 97, 99) == 99
+
+
+def test_the_tighter_stop_keeps_its_share_from_four_tenths_of_the_distance():
+    assert trailed(1, 100, 2, 100.75, 98, TIGHT) == 98 and trailed(1, 100, 2, 101, 98, TIGHT) == 100.25
+    assert trailed(1, 100, 2, 104, 100.25, TIGHT) == 101 and trailed(1, 100, 2, 101, 101, TIGHT) == 101
+    assert trailed(-1, 100, 2, 99.25, 102, TIGHT) == 102 and trailed(-1, 100, 2, 99, 102, TIGHT) == 99.75
 
 
 class Market:
@@ -242,17 +252,17 @@ class Market:
 
 
 def test_the_stop_follows_only_where_the_backtest_favours_it(rig, tmp_path):
-    for trail, stop in ((BAD, 98.1), (BETTER, 103.0)):
+    for trail, stop in ((BAD, 98.1), (BETTER, 101.32)):  # a quarter of the 4.9 it was ahead
         rig.terminal.open_positions.clear()
         teach(rig, tmp_path, nitro=lesson(GOOD, trail=trail))
         rig.terminal.price[GOLD] = (100.0, 100.1)
         market = Market(rig)
         market.finish(105.0, 104.0)
         assert market.position.sl == stop
-    assert any(s.startswith("NITRO moved the stop-loss of XAUUSD.s from 98.1 to 103. That is its entry price or "
-                            "better") for s in rig.said)
+    assert any(s.startswith("NITRO moved the stop-loss of XAUUSD.s from 98.1 to 101.32, which keeps +122.00 USD "
+                            "of its profit. That is its entry price or better") for s in rig.said)
     ticket = market.position.ticket
-    market.finish(110.0, 104.0)  # it already fell back below where the stop belongs
+    market.finish(110.0, 102.0)  # it already fell back below where the stop belongs
     assert rig.terminal.sent[-1] == ("close", GOLD, ticket)
     assert any(f"CLOSED nitro {GOLD} long: +12.50 USD (trailing stop)" in s for s in rig.said)
     assert str(ticket) not in rig.bot.store.get("notes")  # nothing is kept about a closed trade
@@ -269,14 +279,22 @@ def test_a_trade_is_followed_from_its_start_or_not_at_all(rig, tmp_path):
     rig.terminal.price[GOLD] = (100.0, 100.1)
     market = Market(rig)
     market.finish(100.5, 100.2)
+    rig.bot.store.set(notes="{}")  # as for a trade from before the update
+    market.finish(110.0, 109.0)
+    assert market.position.sl == 98.1
+    # One that was followed, and then was not for a while, is followed again by what the price does from then on.
+    again(rig)
+    market = Market(rig)
+    market.finish(100.5, 100.2)
     rig.bot.command("/off trail")
     market.finish(104.0, 103.0)
     rig.bot.command("/on trail")
     market.finish(103.0, 99.0)
+    assert market.position.sl == 98.1  # nor is it closed for where the price was in the meantime
+    market.finish(103.0, 100.0)  # the candle that was running when the switch came back
     assert market.position.sl == 98.1
-    rig.bot.store.set(notes="{}")  # as for a trade from before the update
-    market.finish(110.0, 109.0)
-    assert market.position.sl == 98.1
+    market.finish(102.2, 101.9)
+    assert market.position.sl == 100.62
 
 
 def again(rig):
@@ -293,43 +311,47 @@ def test_what_the_price_did_before_a_trade_was_opened_does_not_move_its_stop(rig
         market.finish(105.0, 104.0)  # no higher than it had been before the trade
         assert market.position.sl == 98.1
         market.finish(104.2, 104.0)
-        assert market.position.sl == pytest.approx(102.2)
+        assert market.position.sl == 101.12  # by that candle's 104.2 alone
         again(rig)
     market = Market(rig, late=300, before=95.0, side=-1)
     market.finish(101.0, 96.0, low=95.0)  # no lower than it had been before the trade
     assert market.position.sl == 102.0
     market.finish(101.0, 96.0, low=95.5)
-    assert market.position.sl == pytest.approx(97.5)
+    assert market.position.sl == 98.88
     again(rig)
     market = Market(rig, late=600, before=100.4)  # trading paused for a while when the candle began
     market.finish(105.0, 104.0)  # it went higher with the trade open
-    assert market.position.sl == 103.0
+    assert market.position.sl == 101.32
     again(rig)
     market = Market(rig, late=600, before=99.6, side=-1)
     market.finish(101.0, 96.0, low=95.0)
-    assert market.position.sl == 97.0
+    assert market.position.sl == 98.75
 
 
 def test_a_trade_that_was_not_seen_being_opened_is_followed_from_its_second_candle(rig, tmp_path):
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
     market = Market(rig)
-    assert json.loads(rig.bot.store.get("notes")) == {str(market.position.ticket): {"bar": market.now, "before": 100.0}}
+    assert json.loads(rig.bot.store.get("notes")) == {
+        str(market.position.ticket): {"risk": 200.0, "bar": market.now, "before": 100.0}}
     rig.bot.store.set(notes="{}")  # as if the order had got no clear answer
     market.finish(105.0, 104.0)
     assert market.position.sl == 98.1
     market.finish(104.2, 104.0)
-    assert market.position.sl == pytest.approx(102.2)
+    assert market.position.sl == 101.12
     rig.terminal.outcomes[market.position.ticket] = (5.0, "stop-loss")
     again(rig)
     market.candles = [[market.now, 100, 101, 99, 100.0]]
     rig.plans, rig.terminal.running = {"nitro": Setup(1, 2.0, 0)}, []  # MetaTrader has no running candle to show
     rig.terminal.answers = [Answer(10009, "done"), Answer(10008, "placed"), None]  # then no order's number, then no answer
+    kept = []
     for _ in rig.terminal.answers[:]:
         rig.tick(new_candle=False)
+        kept.append(json.loads(rig.bot.store.get("notes")))
         rig.terminal.open_positions.clear()
         rig.terminal.running = None
-        rig.bot.store.set(**{"seen:nitro:" + GOLD: ""})
-    assert len(rig.opened()) == 4 and rig.bot.store.get("notes") == "{}"
+        rig.bot.store.set(notes="{}", **{"seen:nitro:" + GOLD: ""})
+    # What the trade risked is kept wherever the order has a number to keep it by.
+    assert len(rig.opened()) == 4 and [list(notes.values()) for notes in kept] == [[{"risk": 200.0}], [], []]
 
 
 def test_only_what_a_candle_did_with_the_trade_open_counts():
@@ -368,13 +390,13 @@ def test_a_style_rests_after_three_losses_in_a_row(rig):
     rig.bot.store.set(**{"off:crypto": "1"})
     rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
 
-    def lose(profit=-20.0):
+    def lose(profit=-200.0):
         rig.tick()
         pos = rig.terminal.open_positions.pop()
         rig.terminal.outcomes[pos.ticket] = (profit, "stop-loss")
         rig.tick(new_candle=False)
 
-    for profit in (-20.0, -20.0, 40.0, -20.0, -20.0):
+    for profit in (-200.0, -200.0, 400.0, -200.0, -200.0):
         lose(profit)
     assert not any("rests there" in s for s in rig.said)
     lose()
@@ -707,8 +729,36 @@ def test_the_backtest_skips_what_the_bot_would_skip(past, defaults):
 
 def test_a_trailing_stop_in_the_backtest(past):
     moves = [(100, 101.5, 99.5, 101.4), (101.4, 101.45, 100.2, 100.3), STILL]
-    assert past(moves, plan=Setup(1, 1.0, 0), trail=True) == [(0, 1, 0.5)]
+    assert past(moves, plan=Setup(1, 1.0, 0), trail=True) == [(0, 1, 0.375)]  # a quarter of the 1.5 it was ahead
     assert past(moves, plan=Setup(1, 1.0, 0)) == []
+
+
+def test_a_trade_that_ends_at_about_nothing_is_no_loss_to_rest_after(past):
+    plan, costs = Setup(1, 1.0, 0), Costs(0.0005)
+    up, back, out = (100, 100.8, 99.5, 100.6), (100.6, 100.7, 99.9, 100.0), (100, 101, 98.5, 100)
+    flat, lost = pytest.approx(-0.075), pytest.approx(-1.075)
+    # Three quarters of the way ahead, and back to the entry price: four times running, and no rest.
+    assert past([up, back] * 4 + [STILL], plan=plan, costs=costs, signals=(0, 2, 4, 6), trail=True) == [
+        (0, 1, flat), (2, 3, flat), (4, 5, flat), (6, 7, flat)]
+    # Nor is it a win: the losses before it still count.
+    assert past([out, out, up, back, out, out, STILL], plan=plan, costs=costs, signals=(0, 1, 2, 4, 5), trail=True) == [
+        (0, 0, lost), (1, 1, lost), (2, 3, flat), (4, 4, lost)]
+    # Without a stop that follows, the same candles are three losses and a rest.
+    assert [t[:2] for t in past([out] * 4 + [STILL], plan=plan, costs=costs, signals=(0, 1, 2, 3))] == [
+        (0, 0), (1, 1), (2, 2)]
+    # A trade that opens far beyond a stop at its entry price has lost like any other.
+    gap, rise = (98.7, 98.8, 98.5, 98.6), (98.6, 100.1, 98.5, 100.0)
+    assert past([up, gap, rise] * 4 + [STILL], plan=plan, costs=costs, signals=(0, 3, 6, 9), trail=True) == [
+        (0, 1, pytest.approx(-1.375)), (3, 4, pytest.approx(-1.375)), (6, 7, pytest.approx(-1.375))]
+    # So has one that ended at its entry price where that costs a tenth of its risk or more.
+    dear = [t[:2] for t in past([up, back] * 4 + [STILL], plan=plan, costs=Costs(0.001), signals=(0, 2, 4, 6), trail=True)]
+    assert dear == [(0, 1), (2, 3), (4, 5)]
+    # And a gain as small as that is no win: the loss after it is the third, and brings the rest.
+    held, small, more = (100, 100.2, 99.9, 100.05), (100.05, 100.1, 99.9, 100.0), (100.15, 100.2, 99.9, 100.0)
+    assert past([out, out, held, small, out, out, STILL], plan=plan, signals=(0, 1, 2, 4, 5), leaves=(1,)) == [
+        (0, 0, -1.0), (1, 1, -1.0), (2, 3, pytest.approx(0.05)), (4, 4, -1.0)]
+    assert past([out, out, held, more, out, out, STILL], plan=plan, signals=(0, 1, 2, 4, 5), leaves=(1,)) == [
+        (0, 0, -1.0), (1, 1, -1.0), (2, 3, pytest.approx(0.15)), (4, 4, -1.0), (5, 5, -1.0)]
 
 
 def test_the_backtest_does_not_look_ahead_at_the_longer_candles(monkeypatch, defaults):
@@ -899,6 +949,12 @@ def test_a_broken_file_of_lessons_does_not_stop_the_bot(rig, tmp_path, caplog):
     study.path.write_text('{"version": 1, "server": "Broker-Demo", "lessons": {}}')
     study.stamp = 1.0
     assert study.load() and study.due("Broker-Demo")  # made by other rules
+    # So was what the version before this one found: its backtest followed a stop in another way.
+    study.save(raw((f"nitro:{GOLD}", lesson(GOOD))))
+    assert study.load() and not study.due("Broker-Demo")
+    study.path.write_text(json.dumps(json.loads(study.path.read_text()) | {"version": 3}))
+    study.stamp = 1.0
+    assert study.load() and study.due("Broker-Demo") and study.about("Broker-Demo", "nitro", GOLD) is None
 
 
 def test_a_broker_without_lessons_is_tested_at_once_and_trades_only_with_a_yes(rig, tmp_path):

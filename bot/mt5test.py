@@ -29,8 +29,9 @@ HIGHER_BARS = 300
 MOVERS = "the biggest movers"  # the lessons take all coins together: the bot picks them by movement
 MOVERS_SECONDS = 4 * 3600
 LATE_ENTRY = 0.5  # no entry once the price has run this share of the stop distance already
-VERSION = 3  # of the saved lessons: raise it when their form or the styles' rules change
+VERSION = 4  # of the saved lessons: raise it when their form or the styles' rules change
 SLIPPAGE = 1.5  # what a round trip costs, in spreads
+SLIGHT = 0.1  # a result within this share of what the trade risked is neither a loss to rest after nor a win
 
 
 # Rules that the bot and the test share -----------------------------------------
@@ -44,12 +45,30 @@ def longer_trend(closes: list[float]) -> int:
     return (closes[-1] > average) - (closes[-1] < average)
 
 
-def trailed(side: int, entry: float, stop: float, best: float, sl: float) -> float:
-    """Where a trailing stop belongs: one stop distance behind the best price, from the
-    moment the trade was that far ahead. Never further away than it is."""
-    if (best - entry) * side < stop:
+@dataclass(frozen=True)
+class Lock:
+    """How a stop-loss follows a trade that is ahead. `even` and `since` are shares of the
+    trade's first stop distance."""
+
+    even: float  # this far ahead, the stop goes to the entry price
+    since: float  # this far ahead, it keeps a share of the best profit so far
+    keep: float  # that share
+
+
+# Chosen on past candles: of the ways to follow that were tried, this one gave back least of
+# what the slower styles made. The tighter one is the owner's to choose, and cost more there.
+FAST = Lock(0.75, 1.0, 0.25)
+TIGHT = Lock(0.4, 0.4, 0.25)
+
+
+def trailed(side: int, entry: float, stop: float, best: float, sl: float, lock: Lock = FAST) -> float:
+    """Where a stop-loss that follows the price belongs once `best` was reached: at the entry
+    price, or further on where it keeps its share of the best profit. Never further away than
+    it is."""
+    ahead = (best - entry) * side
+    if ahead < lock.even * stop:
         return sl
-    level = best - side * stop
+    level = entry + (lock.keep * (best - entry) if ahead >= lock.since * stop else 0.0)
     return max(sl, level) if side > 0 else min(sl, level)
 
 
@@ -105,7 +124,9 @@ def simulate(style: Style, bars: list[list[float]], higher: list[list[float]], c
             paid = costs.spread * SLIPPAGE - nights * (costs.long if side > 0 else costs.short)
             r = ((out - entry) * side - entry * paid) / stop
             done.append(Trade(int(bars[at][0]), int(end), r, against))
-            pos, losses = None, losses + 1 if r < 0 else 0
+            # A trade that ended at about nothing, as most do behind a stop at the entry price, is
+            # neither a loss to rest after nor a win.
+            pos, losses = None, losses if abs(r) < SLIGHT else losses + 1 if r < 0 else 0
             if rules.cooldown_losses and losses >= rules.cooldown_losses:
                 losses, rested = 0, after[0] + rules.cooldown_hours * 3600
             if end == after[0]:

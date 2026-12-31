@@ -18,8 +18,8 @@ from datetime import datetime, timezone
 
 from .config import Config
 from .judge import debate
-from .mt5test import (HIGHER, HIGHER_BARS, LATE_ENTRY, MOVERS, MOVERS_SECONDS, SECONDS, biggest, longer_trend,
-                      trailed)
+from .mt5test import (FAST, HIGHER, HIGHER_BARS, LATE_ENTRY, MOVERS, MOVERS_SECONDS, SECONDS, SLIGHT, TIGHT, Lock, biggest,
+                      longer_trend, trailed)
 from .settings import AGGRESSIVE, SETTINGS, Settings
 from .store import Store
 from .strategy import atr
@@ -41,6 +41,7 @@ MOMENT = 1.0  # seconds before asking MetaTrader the same thing again
 STUCK_SECONDS = 1800
 EXTRAS = ("ask", "judge", "trail", "news")  # switches that are not about what is traded
 STRONG = 3  # points in the argument about a trade from which its case counts as strong
+STEP = 0.1  # a stop that follows at every look at the price moves on by this share of the first stop distance
 CONFIRM = 600  # seconds for which a typed yes still answers what the bot asked back about a setting
 OVER = (0.0, "")  # such a question that is closed: a yes or no typed after it answers nothing
 ASKED = "put to you as a question"
@@ -65,7 +66,7 @@ HELP = """Commands:
 /why - what became of each signal, and what holds the bot back
 /outlook - the big picture of each symbol, from daily candles
 /news - news that is due for the dollar, and headlines
-/settings - gold lot sizes, risk limits and the trailing stop
+/settings - trade sizes, risk limits and the trailing stop
 /sizes - what a gold trade would be right now, for each style
 /profit - results per style
 /daily - results per day
@@ -388,10 +389,23 @@ class Mt5Bot:
                 )
             # Another broker has its own names for the symbols, and its own smallest sizes.
             self.names, self.movers, self.movers_at, self.movers_tries = {}, [], 0.0, 0
+        demo = not account.real and not account.contest
+        if self.store.get("preset") == name != self.store.get("preset_size"):
+            # An account that an earlier version of this program gave those settings, and that still
+            # has them as they were, gets what has been added to them since. Once as well.
+            self.store.set(preset_size=name)
+            as_given = all(self.s.get(n) == value for n, value in AGGRESSIVE.items() if n != "size")
+            if self.m.demo_preset == "aggressive" and demo and as_given and "size" not in self.s.changed():
+                self.s.set("size", AGGRESSIVE["size"])
+                self.telegram.send(Message(
+                    "New in the Aggressive gold settings that this demo account runs with: "
+                    f"{SETTINGS['size'].title.lower()} {self.s.show('size')}{self._worth('size', self.s.get('size'))}. "
+                    "It does not change the sizes chosen for gold. No real money is at risk here, and /settings "
+                    "changes it back.", [[("Settings", "settings"), ("What a gold trade would be now", "sizes")]],
+                ))
         if self.store.get("preset") != name:
             # Once for each account. What the owner has already chosen there is left as it is.
-            self.store.set(preset=name)
-            demo = not account.real and not account.contest
+            self.store.set(preset=name, preset_size=name)
             if self.m.demo_preset == "aggressive" and demo and not self.s.changed():
                 for setting, value in AGGRESSIVE.items():
                     self.s.set(setting, value)
@@ -750,6 +764,11 @@ class Mt5Bot:
             usual = others.get("gold_lots", self.s.get("gold_lots"))
             by_risk = self._worth("gold_lots", usual, others).strip(" ()")
             return f" ({', '.join(filter(None, [self.s.show('gold_lots', usual), by_risk]))})"
+        if name == "size":
+            most = others.get("max_trade_risk", self.s.get("max_trade_risk"))
+            shares = [min(getattr(self.m, f"risk_{style}") * value, most) for style in STYLES]
+            span = f"{min(shares) * 100:.3g}%" + (f" to {max(shares) * 100:.3g}%" if max(shares) > min(shares) else "")
+            return f" ({span} of the account on a trade)"
         return f" ({a.equity * value:,.2f} {a.currency} now)" if a and SETTINGS[name].kind == "share" else ""
 
     def panel(self, said: str = "") -> Message:
@@ -804,7 +823,8 @@ class Mt5Bot:
         if len(names) == 1:
             lines = [f"{s.title}: {self.s.show(s.name)}{self._worth(s.name, now)}", s.about,
                      f"config.toml says: {self.s.show(s.name, self.s.default(s.name))}. "
-                     f"To type a value of your own: /set {s.name} " + ("on" if s.kind == "switch" else "0.07")]
+                     f"To type a value of your own: /set {s.name} "
+                     + {"switch": "on", "times": "2.5"}.get(s.kind, "0.07")]
             row = [(("* " if abs(c - now) < 1e-9 else "") + self.s.show(s.name, c), f"~set {s.name} {c:g}")
                    for c in s.choices]
             return Message("\n".join(lines), [row, [("« Settings", "~settings")]])
@@ -847,13 +867,14 @@ class Mt5Bot:
         if names[1:] != ["yes"]:
             a = self.account
             lines = ["Aggressive gold would set:"]
-            lines += [f"  {SETTINGS[n].title}: {self.s.show(n, v)}{self._worth(n, v)}" for n, v in AGGRESSIVE.items()]
+            lines += [f"  {SETTINGS[n].title}: {self.s.show(n, v)}{self._worth(n, v, AGGRESSIVE)}"
+                      for n, v in AGGRESSIVE.items()]
             lines.append(
                 f"{self._evidence()} Every trade is cut whenever it could lose more than one trade may. "
-                "Bigger sizes win and lose faster by the same factor, and in tests every style has at some time "
-                "fallen by 5 to 15 times what one trade risks. In the same tests a trailing stop gave back a third "
-                "or more of what the slower styles made on gold. /lessons shows how each did on your broker's "
-                "past prices, with and without it."
+                "Bigger sizes win and lose faster by the same factor, and in tests even the styles that made "
+                "money have at some time fallen by 5 to 25 times what one trade risks. In the same tests a stop "
+                "that follows the price cost the slower styles on gold between nothing and two thirds of what "
+                "they made. /lessons shows how each did on your broker's past prices, with and without it."
             )
             if a and a.real:
                 lines.append("This is a REAL account.")
@@ -881,6 +902,11 @@ class Mt5Bot:
                 "for every style." if self.study else
                 "No backtest is kept here, so the sizes for gold count in full for every style.")
 
+    def _share(self, style: Style) -> float:
+        """The share of the account that a style risks on a trade: config.toml's, times the
+        size the owner set."""
+        return getattr(self.m, f"risk_{style.name}") * self.s.get("size")
+
     def _asks(self, style: Style, info: Symbol, per_lot: float, account: Account, strong: bool = False,
               proven: bool = True) -> float:
         """The size for gold that a style asks for, before any limit cuts it: the size the owner
@@ -890,7 +916,7 @@ class Mt5Bot:
         if not lots:
             return 0.0
         if not proven:
-            lots = min(lots, account.equity * getattr(self.m, f"risk_{style.name}") / per_lot)
+            lots = min(lots, account.equity * self._share(style) / per_lot)
         return max(fit(info, lots), info.volume_min)
 
     def _gold_lots(self, symbol: str, strong: bool = False) -> float:
@@ -908,7 +934,7 @@ class Mt5Bot:
         where the smallest trade risks more than that share, the owner is asked. Where the open
         trades leave room for less than half of it, there is no trade."""
         cur, least = account.currency, per_lot * info.volume_min
-        budget = account.equity * getattr(self.m, f"risk_{style.name}")
+        budget = account.equity * self._share(style)
         most = account.equity * self.s.get("max_trade_risk")
         limit = min(most, room)
         bound = "the limit for all open trades leaves" if room < most else "one trade may lose at most"
@@ -1163,7 +1189,7 @@ class Mt5Bot:
             "Styles: " + ", ".join(state(name) for name in STYLES),
             "Asking you about setups that nearly fit: " + ("OFF" if self.off("ask") else "on"),
             "Arguing about each trade: " + ("OFF" if self.off("judge") else "on")
-            + ", trailing stops "
+            + (", tighter trailing stops " if self.s.on("trail_tight") else ", trailing stops ")
             + ("on every trade but swing's" if self.s.on("trail_always") else "where the backtest favours them")
             + ": " + ("OFF" if self.off("trail") else "on"),
             "No new trades around big news for the dollar: " + (
@@ -1490,14 +1516,19 @@ class Mt5Bot:
                 f"Today so far: {closes['sum']:+,.2f} {currency} from {closes['n']} closed trade"
                 + ("" if closes["n"] == 1 else "s"), [[("Status", "status"), ("Profit", "profit")]],
             ))
-            self._rest(what, profit)
+            self._rest(what, profit, note.get("risk"))
         if now != known:
             self.store.set(tickets=json.dumps(now))
 
-    def _rest(self, what: str, profit: float) -> None:
-        """After several losses in a row on one symbol, a style leaves it alone for a while."""
+    def _rest(self, what: str, profit: float, risk: float | None = None) -> None:
+        """After several losses in a row on one symbol, a style leaves it alone for a while.
+        `risk` is what the trade could lose at its first stop-loss, where that is known: one
+        that ended at about nothing, as most do behind a stop at the entry price, is neither
+        a loss nor a win here."""
         name, symbol = what.rsplit(" ", 1)[0].split(" ", 1)
         key = f"losses:{name}:{symbol}"
+        if risk and abs(profit) < SLIGHT * risk:
+            return
         losses = int(self.store.number(key)) + 1 if profit < 0 else 0
         if self.m.cooldown_losses and losses >= self.m.cooldown_losses:
             until = time.time() + self.m.cooldown_hours * 3600
@@ -1510,9 +1541,10 @@ class Mt5Bot:
         self.store.set(**{key: str(losses)})
 
     def _note(self, ticket: int, **news) -> dict:
-        """What the bot keeps about an open trade: how far the candle it began in had gone by
-        then, how far its first stop was, whether the stop follows the price, whether it has
-        moved, and why the bot closed the trade."""
+        """What the bot keeps about an open trade: what it risked, how far the candle it began
+        in had gone by then, how far its first stop was, whether the backtest's rule moves the
+        stop, by which rule the stop follows now and from which candle on, whether it has moved,
+        and why the bot closed the trade."""
         notes = json.loads(self.store.get("notes") or "{}")
         note = notes.setdefault(str(ticket), {})
         if news:
@@ -1521,40 +1553,61 @@ class Mt5Bot:
         return note
 
     def _trails(self, style: Style, symbol: str) -> tuple[bool, bool]:
-        """Whether the stop-loss of a new trade follows the price, and whether that is the owner's
-        wish for every trade, not the backtest's finding."""
+        """Whether the backtest says that a stop-loss which follows the price pays for this
+        style here, and whether the owner wants one on every trade."""
         lesson = self._lesson(style, symbol)
         # The long view is meant to sit through pullbacks: there only the backtest decides.
-        always = self.s.on("trail_always") and style is not SWING
-        return always or bool(lesson and lesson.trail_helps), always
+        return bool(lesson and lesson.trail_helps), self.s.on("trail_always") and style is not SWING
+
+    def _lock(self) -> Lock:
+        """How a stop-loss follows, as the owner has set it."""
+        return TIGHT if self.s.on("trail_tight") else FAST
+
+    def _rule(self, followed: bool) -> str:
+        """The name of the rule by which a trade's stop-loss follows as things stand, or none."""
+        return "" if self.off("trail") or not followed else "tight" if self._lock() is TIGHT else "fast"
 
     def _follow(self, style: Style, pos: Position, info: Symbol | None, since: list) -> None:
-        """Move the stop-loss behind a trade in profit: where the backtest says that pays, or
-        on every trade if the owner set that. It is settled while the trade is new, because the
-        backtest only knows trades that were followed from their start. `since` holds the
-        candles finished since then."""
+        """Move the stop-loss behind a trade that is ahead. Where the backtest says that this
+        pays, it is done each time a candle finishes: that is settled while the trade is new,
+        because the backtest only knows trades that were followed from their start. Where the
+        owner wants it on every trade, it is done for each open one at every look at the
+        price. A trade that comes under a rule later than at its start is followed by what
+        the price does from then on. `since` holds the candles finished since the trade began."""
         note = self._note(pos.ticket)
-        if "trail" not in note:
+        helps, always = self._trails(style, pos.symbol)
+        new = "trail" not in note
+        if new:
             # The first distance may be on record already: the owner can move a stop before this.
             stop = note.get("first") or ((pos.price - pos.sl) * pos.side if pos.sl else 0)
-            wanted, always = self._trails(style, pos.symbol)
-            note = self._note(pos.ticket, first=stop, trail=bool(len(since) <= 1 and stop > 0 and wanted), live=always)
-        if note["trail"] and self.off("trail"):
-            note = self._note(pos.ticket, trail=False)
-        if info is None or not note["trail"]:
+            note = self._note(pos.ticket, first=stop, trail=bool(len(since) <= 1 and stop > 0 and helps))
+        if info is None or not note["first"] > 0:
             return
-        sl, entry = stop_of(pos), round(pos.price, info.digits)
-        followed = since if since and counts(note, since[0], pos.side) else since[1:]
-        if followed:
-            best = max(b[2] for b in followed) if pos.side > 0 else min(b[3] for b in followed)
-            sl = round(trailed(pos.side, pos.price, note["first"], best, sl), info.digits)
-        if note.get("live") and (sl - entry) * pos.side < 0:
-            # The owner's wish: the stop goes to the entry price as soon as the trade is one stop
-            # distance ahead, without waiting for a candle to finish there.
+        rule = self._rule(note["trail"] or always)
+        if rule != note.get("rule", ""):
+            # Followed from now on, or by another rule than until now: what the price did before
+            # closes the trade for nobody. The candles count that begin after this moment, and all
+            # of them only for a trade that the backtest's rule follows from its start.
+            start = 0 if new and note["trail"] else since[-1][0] if since else pos.time - SECONDS[style.timeframe]
+            note = self._note(pos.ticket, rule=rule, **({"from": start} if rule else {}))
+        if not rule:
+            return
+        now, entry = stop_of(pos), round(pos.price, info.digits)
+        # Not the candle that was running at that moment, which is the first to finish after it.
+        later = [bar for bar in since if bar[0] > note["from"]][1:] if note["from"] else since
+        followed = [bar for bar in later if bar is not since[0] or counts(note, bar, pos.side)]
+        reached = [max(b[2] for b in followed) if pos.side > 0 else min(b[3] for b in followed)] if followed else []
+        if always:
             bid, ask = self.terminal.tick(pos.symbol)
-            if ((bid if pos.side > 0 else ask) - pos.price) * pos.side >= note["first"]:
-                sl = entry
-        if (sl - stop_of(pos)) * pos.side >= info.point:
+            reached.append(bid if pos.side > 0 else ask)
+        if not reached:
+            return
+        best = max(reached) if pos.side > 0 else min(reached)
+        sl = round(trailed(pos.side, pos.price, note["first"], best, now, self._lock()), info.digits)
+        # A stop at the entry price or better already: followed at every look, it moves on in steps,
+        # so that neither the broker nor the owner hears of every tick.
+        step = STEP * note["first"] if always and (now - entry) * pos.side >= 0 else 0.0
+        if (sl - now) * pos.side >= max(info.point, step):
             self._move(style, pos, info, sl)
 
     def _move(self, style: Style, pos: Position, info: Symbol, sl: float) -> None:
@@ -1572,13 +1625,35 @@ class Mt5Bot:
             entry = round(pos.price, info.digits)
             self._note(pos.ticket, moved="even" if sl == entry else True)
             safe = (sl - entry) * pos.side >= 0 > (stop_of(pos) - entry) * pos.side
+            kept = self.terminal.loss_per_lot(pos.symbol, pos.side, pos.price, sl) if sl != entry else None
             self.telegram.send(
                 f"{style.name.upper()} moved the stop-loss of {pos.symbol} " + (f"from {pos.sl:g} " if pos.sl else "")
-                + f"to {sl:g}"
+                + f"to {sl:g}" + (f", which keeps {self._money(kept * pos.volume)} of its profit" if kept else "")
                 + (". That is its entry price or better: this trade can lose no more than its costs." if safe else "")
             )
         else:
             log.warning("Could not move the stop of %s: %s", pos.symbol, answer.comment if answer else "no answer")
+
+    def _following(self, style: Style, info: Symbol, plan, price: float) -> str:
+        """What a new trade's message says about its stop-loss, where that follows the price."""
+        helps, always = self._trails(style, info.name)
+        if self.off("trail") or not (helps or always):
+            return ""
+        lock, lesson = self._lock(), self._lesson(style, info.name)
+
+        def at(share: float) -> str:
+            return f"{round(price + plan.side * share * plan.stop, info.digits):g}"
+
+        keeps = f"keeps {lock.keep:.0%} of the best profit so far"
+        text = (f"\nThe stop-loss follows by itself: from {at(lock.since)} on it {keeps}" if lock.since <= lock.even else
+                f"\nThe stop-loss follows by itself: once the price reaches {at(lock.even)} it moves to the entry "
+                f"price, and from {at(lock.since)} on it {keeps}")
+        text += "." if always else ", each time a candle finishes."
+        # Its numbers are those of the usual rule. Where a stop that follows did better, nothing is to be said.
+        if lock is FAST and lesson and lesson.trail.total < lesson.all.total:
+            text += (f" In the backtest here a stop that stays did better: {lesson.all.total:+.1f}R against "
+                     f"{lesson.trail.total:+.1f}R. /settings")
+        return text
 
     def _place(self, style: Style, symbol: str) -> str:
         """What the lessons about this style call the symbol."""
@@ -1835,18 +1910,20 @@ class Mt5Bot:
             if answer is None or answer.code != BAD_FILLING:
                 break
         if answer is not None and answer.code in DONE:
-            if running and answer.ticket:
-                self._note(answer.ticket, bar=running[0], before=running[2 if plan.side > 0 else 3])
+            kept = {"risk": risk}
+            if running:
+                kept |= {"bar": running[0], "before": running[2 if plan.side > 0 else 3]}
+            rule = self._rule(self._trails(style, symbol)[1])
+            if rule:  # the owner wants the stop to follow every trade: this one from its start
+                kept |= {"rule": rule, "from": 0}
+            if answer.ticket:
+                self._note(answer.ticket, **kept)
             target = f", target {tp:g}" if tp else ""
             size = f"\n{sized[0].upper()}{sized[1:]}." if sized and what == "take" else ""
             if strong and self._gold_lots(symbol, True) > self._gold_lots(symbol):
                 size += "\nThe case is strong, so it asked for the bigger size."
             size += plain
-            follows, at_once = self._trails(style, symbol)
-            if follows and not self.off("trail"):
-                size += (f"\nOnce the price reaches {round(price + plan.side * plan.stop, info.digits):g}, the "
-                         f"stop-loss moves to the entry price{'' if at_once else ' when that candle finishes'}, "
-                         "and follows the price from there.")
+            size += self._following(style, info, plan, price)
             buttons = [[("Close it", f"close {answer.ticket}"), ("Stop to entry price", f"be {answer.ticket}")]]
             self.telegram.send(Message(
                 f"{who} took a trade{' with your yes' if confirmed else ''}: {way} {volume:g} {symbol} at about {price:g}\n"

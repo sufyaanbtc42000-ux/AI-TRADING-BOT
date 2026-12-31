@@ -12,7 +12,7 @@ class Setting:
     name: str
     title: str
     about: str
-    kind: str  # "lots", "share" or "switch"
+    kind: str  # "lots", "share", "times" or "switch"
     low: float
     high: float
     choices: tuple[float, ...]
@@ -33,6 +33,11 @@ SETTINGS = {s.name: s for s in (
             "The size for gold when the case is strong: the style made money in the backtest and trades with "
             "the longer trend. It only counts while a size for gold is set.", "lots", 0.0, 10.0,
             (0.0, 0.10, 0.15, 0.20), zero="the same"),
+    Setting("size", "Size of every trade",
+            "Each style risks a share of the account on a trade, as config.toml says. This multiplies that "
+            "share: with x3 every trade is three times as big, and wins and loses three times as fast. A "
+            "trade is still cut to what one trade may lose, and the limit for all open trades still counts. "
+            "It does not change the sizes chosen for gold.", "times", 0.1, 10.0, (1.0, 2.0, 3.0, 5.0)),
     Setting("max_trade_risk", "Most one trade may lose",
             "No single trade may lose more than this share of the account at its stop-loss. A bigger size is "
             "cut to fit.", "share", 0.005, 0.20, (0.02, 0.05, 0.10)),
@@ -46,16 +51,25 @@ SETTINGS = {s.name: s for s in (
             "Once the account is this far below its highest value, no new trade is opened until you send /resume.",
             "share", 0.05, 0.90, (0.15, 0.25, 0.40)),
     Setting("trail_always", "Trailing stop on every trade",
-            "Once a trade is ahead by the distance of its first stop-loss, the stop moves to the entry price at "
-            "once, and from there it follows the price each time a candle finishes. Off: only where the backtest "
-            "on your broker's prices says that this pays, and then only when a candle finishes. It counts for "
-            "trades opened from now on, and not for swing, which is meant to hold a trade through pullbacks.",
+            "The stop-loss of every open trade then moves by itself, each time the bot looks at the price: once "
+            "a trade is ahead by three quarters of its first stop distance, the stop goes to the entry price, and "
+            "once it is ahead by the whole distance, the stop keeps a quarter of the best profit so far. Off: only "
+            "where the backtest on your broker's prices says that this pays, and then only when a candle "
+            "finishes. For a trade that is open already, it counts what the price does from then on. Not for "
+            "swing, which is meant to hold a trade through pullbacks.",
+            "switch", 0.0, 1.0, (0.0, 1.0), riskier=False),
+    Setting("trail_tight", "Tighter trailing stop",
+            "A stop-loss that follows the price then starts sooner: once a trade is ahead by four tenths of its "
+            "first stop distance, the stop keeps a quarter of the best profit so far. On past prices that ended "
+            "many trades early that went on to win, and cost the slower styles most of what they made. The "
+            "backtest on your broker's prices does not try it.",
             "switch", 0.0, 1.0, (0.0, 1.0), riskier=False),
 )}
 
-# What "aggressive" means here: gold in the sizes asked for, and limits that leave room for them.
-AGGRESSIVE = {"gold_lots": 0.10, "gold_lots_strong": 0.15, "max_trade_risk": 0.05, "max_open_risk": 0.15,
-              "daily_loss_limit": 0.10, "max_drawdown": 0.30, "trail_always": 1.0}
+# What "aggressive" means here: gold in the sizes asked for, every other trade three times its
+# share, and limits that leave room for them.
+AGGRESSIVE = {"gold_lots": 0.10, "gold_lots_strong": 0.15, "size": 3.0, "max_trade_risk": 0.05,
+              "max_open_risk": 0.15, "daily_loss_limit": 0.10, "max_drawdown": 0.30, "trail_always": 1.0}
 
 
 class Settings:
@@ -109,7 +123,7 @@ class Settings:
         return before
 
     def read(self, name: str, text: str) -> float:
-        """A value as the owner typed it: 0.1, 10%, on, off. ValueError says what is wrong."""
+        """A value as the owner typed it: 0.1, 10%, x3, on, off. ValueError says what is wrong."""
         s, word = SETTINGS[name], text.strip().lower().replace(",", ".")
         if s.kind == "switch":
             if word in ("on", "yes", "1", "true"):
@@ -117,6 +131,8 @@ class Settings:
             if word in ("off", "no", "0", "false"):
                 return 0.0
             raise ValueError("send on or off")
+        if s.kind == "times":
+            word = word.strip("x\u00d7 ")
         try:
             number = float(word.rstrip("%"))
         except ValueError:
@@ -137,4 +153,6 @@ class Settings:
             return "on" if value >= 0.5 else "off"
         if s.kind == "lots":
             return f"{value:.2f}" if value else s.zero
+        if s.kind == "times":
+            return f"x{value:g}"
         return f"{value * 100:g}%"

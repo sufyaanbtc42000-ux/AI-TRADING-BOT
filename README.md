@@ -156,34 +156,36 @@ bot only ever closes its own. `/settings` changes them from Telegram (see below)
 Results on Bitstamp's past prices, in R (1R is what one trade risks). The first three
 styles traded the three biggest movers out of ten coins, as the bot does:
 
-| Style | Traded on | Period | Trades | Total | Worst losing run |
-| --- | --- | --- | --- | --- | --- |
-| `nitro` | biggest movers | 200 days | 973 | −149 | −182 |
-| `moderate` | biggest movers | 680 days | 457 | −95 | −120 |
-| `sniper` | biggest movers | 710 days | 199 | +11 | −25 |
-| `ema` | BTC | 580 days | 247 | +41 | −15 |
+| Style | Traded on | Period | Trades | Total | Worst losing run | Total with a trailing stop | With the tighter one |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `nitro` | biggest movers | 200 days | 976 | −150 | −183 | −182 | −212 |
+| `moderate` | biggest movers | 680 days | 458 | −96 | −122 | −21 | −33 |
+| `sniper` | biggest movers | 710 days | 199 | +11 | −25 | +25 | +18 |
+| `ema` | BTC | 580 days | 248 | +35 | −18 | +28 | +1 |
 
 Each trade paid one and a half spreads (a spread is taken as 0.05% for BTC, 0.1% for ETH
-and 0.15% for other coins), but no overnight financing. `nitro` and `moderate` lose clearly.
-`sniper` is too close to zero to tell. `ema` did best, but its settings were chosen on part
-of the same prices.
+and 0.15% for other coins), but no overnight financing. `nitro` and `moderate` lose clearly,
+with any stop. `sniper` is too close to zero to tell. `ema` did best, but its settings were
+chosen on part of the same prices.
 
 The same styles on gold, on two years of COMEX gold futures prices (ten for `swing`), with a
 spread of 0.008% and the financing of every night:
 
-| Style | Period | Trades | Total | Worst losing run | Total with a trailing stop |
-| --- | --- | --- | --- | --- | --- |
-| `nitro` | 62 days | 122 | −12 | −15 | −11 |
-| `moderate` | 833 days | 115 | +40 | −12 | +18 |
-| `sniper` | 721 days | 31 | +20 | −5 | +6 |
-| `ema` | 684 days | 179 | +33 | −9 | +20 |
-| `swing` | 7 years | 16 | +20 | −5 | +5 |
+| Style | Period | Trades | Total | Worst losing run | Total with a trailing stop | With the tighter one |
+| --- | --- | --- | --- | --- | --- | --- |
+| `nitro` | 62 days | 123 | −13 | −16 | −9 | −8 |
+| `moderate` | 833 days | 116 | +39 | −12 | +13 | −18 |
+| `sniper` | 721 days | 31 | +20 | −5 | +9 | +11 |
+| `ema` | 684 days | 183 | +34 | −9 | +40 | +36 |
+| `swing` | 7 years | 16 | +20 | −5 | +16 | −2 |
 
 Gold rose through most of those years and most of the gain came from bought trades, so this
 says more about gold than about the styles. Futures are not your broker's contract either:
-what counts is the bot's own test on your broker's prices. Two things do stand out. The fast
-style lost money on gold as well. And a trailing stop gave back between a third and three
-quarters of what the slower styles made.
+what counts is the bot's own test on your broker's prices. Three things do stand out. The
+fast style lost money everywhere, with every stop and every stop distance that was tried. A
+stop that follows the price cost `moderate` two thirds and `sniper` half of what they made
+on gold, while `ema` did a little better with it. And the tighter one came out worse than
+the usual one in seven of the nine rows: it ends many trades early that went on to win.
 None of this is evidence that a style will make money.
 
 ### Switches on Telegram
@@ -240,16 +242,19 @@ would be a bigger trade than the size you chose, for a usual case or for a stron
 | --- | --- | --- |
 | Gold lots | Gold with a size you choose instead of a share of the account. 0.10 lots are 10 ounces: each dollar the price moves is 10 dollars. It counts in full for the styles that made money on gold in the backtest | sized by risk |
 | Gold lots for a strong case | The size when the style made money in the backtest and trades with the longer trend. Where the open trades leave no room for half of it, the trade is taken as a usual one | the same |
+| Size of every trade | Each style's share of the account, times this: `x3` trades three times as big. Not for the sizes chosen for gold | x1 |
 | Most one trade may lose | A size that would lose more at its stop-loss is cut to fit | 5% |
 | Most all open trades may lose | No new trade beyond this. A trade is cut to the room that is left, and not opened when less than half of it fits | 6% |
 | Stop for the day after losing | Until 00:00 UTC | 3% |
 | Stop altogether after falling | From the account's highest value, until `/resume` | 15% |
-| Trailing stop on every trade | Instead of only where the backtest favours it. Not for `swing` | off |
+| Trailing stop on every trade | Instead of only where the backtest favours it, and at every look at the price instead of when a candle finishes. Not for `swing` | off |
+| Tighter trailing stop | The stop follows sooner | off |
 
-**Aggressive gold** sets them together: gold in 0.10 lots, 0.15 for a strong case, each trade
-cut to 5% of the account, open trades up to 15%, a stop for the day at 10%, a halt at 30%
-below the highest value, and a trailing stop on every trade. `/sizes` shows what each style
-would trade on gold right now and what that loses at its stop-loss.
+**Aggressive gold** sets them together: gold in 0.10 lots, 0.15 for a strong case, every
+other trade three times its share of the account, each trade cut to 5% of the account, open
+trades up to 15%, a stop for the day at 10%, a halt at 30% below the highest value, and a
+trailing stop on every trade. `/sizes` shows what each style would trade on gold right now
+and what that loses at its stop-loss.
 
 **The size follows the evidence.** A size you choose for gold counts in full for a style only
 where the backtest on your broker's prices shows that this style made money on gold
@@ -260,35 +265,59 @@ finds that it made money, and loses it when one no longer does. With `/off judge
 weighed, and the size counts for every style.
 
 **A demo account starts with Aggressive gold by itself**, because no real money is at risk
-there, and says so on Telegram. It does that once, when it first meets an account. "As in
-config.toml" under `/settings` takes it back, and `demo_preset = ""` in `config.toml` keeps
-the bot from doing it on an account that it has not met yet. On a real account, and on one
-in a competition, the bot never raises anything without your yes.
+there, and says so on Telegram. It does that once, when it first meets an account. A demo
+account that still runs with these settings as an earlier version of the bot gave them gets
+the bigger size of every trade added, once as well, and is told. "As in config.toml" under
+`/settings` takes it back, and `demo_preset = ""` in `config.toml` keeps the bot from doing
+it on an account that it has not met yet. On a real account, and on one in a competition,
+the bot never raises anything without your yes.
 
 **What a fixed size means.** A stop-loss sits about 0.4% of the price away for `nitro`, 1%
 for `moderate` and `ema`, and 2% or more for `sniper` and `swing`. As an example: with gold
 at 3,000 dollars, moderate's stop is about 30 dollars away, and 0.10 lots lose about 300
 dollars there. On an account of 3,000 that is 10% in one trade, so the size is cut to what
-one trade may lose: at 5% it becomes 0.05 lots. In the tests above, each style has at some
-time lost 5 to 15 times the risk of one trade before it recovered. With trades of 5% that
-is a fall of a quarter to three quarters of the account. A bigger size does not change
-whether a style makes money. It makes the gains and the losses bigger by the same factor.
+one trade may lose: at 5% it becomes 0.05 lots. In the tests above, each style that made
+money has at some time lost 5 to 25 times the risk of one trade before it recovered. With
+trades of 3% that is a fall of 15% to 75% of the account, and the bot halts at the fall
+that is set. A bigger size does not change whether a style makes money. It makes the gains
+and the losses bigger by the same factor.
 
 **A broker's credit** (a bonus) is part of the account's equity, so sizes and limits count
 on it, but it is not your money: where half of the account is credit, a loss of 5% of the
 account is 10% of what you paid in. The bot tells you how much of the account is credit.
 Ask your broker what happens to it when you lose or withdraw.
 
-**Trailing stop.** Once a trade is one stop distance ahead, its stop-loss moves to the entry
-price and then follows the price, one stop distance behind, each time a candle finishes. In
-tests that helped some styles and hurt others, so the bot only does it where your broker's
-history favours it. This is settled when a trade opens, and `/lessons` shows both results.
-"Trailing stop on every trade" under `/settings` does it for every trade opened from then
-on, except swing's, and then the first step does not wait for the candle: the stop-loss goes
-to the entry price as soon as the price is one stop distance ahead. The trade message names
-that price. Under each trade message there is also a button "Stop to entry price" (`/be`):
-once the price is beyond the entry price, it moves that trade's stop-loss there, and the
-trade can lose no more than its costs. `/off trail` stops all following.
+**Trailing stop.** A stop-loss that follows the price. Once a trade is ahead by three
+quarters of its first stop distance, its stop-loss moves to the entry price. Once it is ahead
+by the whole distance, the stop keeps a quarter of the best profit so far: a trade that has
+been two distances ahead can no longer end with less than half a distance. In tests that
+helped some styles and hurt others, so the bot only does it where your broker's history
+favours it, each time a candle finishes. This is settled when a trade opens, and `/lessons`
+shows both results.
+
+"Trailing stop on every trade" under `/settings` does it for every open trade, except
+swing's, and at every look at the price (every 15 seconds) instead of when a candle finishes.
+From the entry price on, the stop moves in steps of a tenth of the first stop distance, and
+each move is reported with the profit that it keeps. The message about a new trade names the
+prices, and says so where the backtest on your broker's prices did better with a stop that
+stays. "Tighter trailing stop" starts sooner: from four tenths of the distance on, the stop
+keeps a quarter of the best profit. That is what moving a stop into profit by hand as soon
+as a trade is ahead comes to, and in the tests above it cost most.
+
+No trade is closed because you changed one of these two settings, sent `/on trail` after
+`/off trail`, or updated the bot: a trade that is open at that moment is followed by what
+the price does from then on, and where it had been before does not count.
+
+The rule was chosen on past prices, from some sixty that were tried: a fixed distance behind
+the price, sooner, later, and pulling the stop up behind a strong candle. It gave back
+least, and with so many tried on the same prices, part of that is luck. Pulling the stop up
+behind a strong candle lost money against it in every form, so the bot does not do that.
+Checked on one-minute and five-minute candles, following at every look came out close to
+following candle by candle, which is what the bot's own backtest does.
+
+Under each trade message there is also a button "Stop to entry price" (`/be`): once the
+price is beyond the entry price, it moves that trade's stop-loss there, and the trade can
+lose no more than its costs. `/off trail` stops all following.
 
 ### Why it did or did not trade
 
@@ -375,7 +404,8 @@ made less. So the judge filters out what clearly fails. It does not make a style
 
 **Rest after losses.** After three losses in a row on one symbol a style leaves that symbol
 alone for 24 hours (`cooldown_losses` and `cooldown_hours` in `config.toml`). `/on nitro`
-ends nitro's rest.
+ends nitro's rest. A trade that ended at about nothing, within a tenth of what it risked, as
+most do behind a stop at the entry price, counts as neither a loss nor a win here.
 
 ### Reports on Telegram
 

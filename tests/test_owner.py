@@ -100,12 +100,16 @@ def test_new_settings_in_config_are_checked(tmp_path):
         return config.load(path).mt5
 
     assert load("gold_lots = 0.1\ntrail_always = true").trail_always is True
+    assert (load("").size, load("").trail_tight) == (1.0, False) and load("size = 3\ntrail_tight = true").size == 3.0
+    assert load("size = 3\ntrail_tight = true").trail_tight is True and (load("size = 0.1").size, load("size = 10").size) == (0.1, 10)
     assert load("gold_lots = 0.1").gold_lots == 0.1 and load("").news_minutes == 30 and load("").risk_swing == 0.01
     # The fast style has lost money in every test, so it no longer has the biggest share.
     assert load("").risk_nitro == 0.01 and load("risk_nitro = 0.02").risk_nitro == 0.02
     assert load("").demo_preset == "aggressive" and load('demo_preset = ""').demo_preset == ""
     for text, wrong in (("trail_always = 1", "trail_always must be true or false"), ("gold_lots = 11", "gold_lots"),
                         ("gold_lots_strong = -1", "gold_lots"), ("max_trade_risk = 0.3", "max_trade_risk"),
+                        ("size = 0", "size must be between 0.1 and 10"), ("size = 11", "size must be"),
+                        ("trail_tight = 1", "trail_tight must be true or false"),
                         ("max_trade_risk = 0", "max_trade_risk"), ("news_minutes = 500", "news_minutes"),
                         ("news_minutes = 1.5", "news_minutes must be a whole number"),
                         ("risk_swing = 0.2", "each risk"), ('demo_preset = "wild"', "demo_preset must be"),
@@ -119,7 +123,8 @@ def test_settings_are_changed_with_buttons_and_a_yes_where_more_can_be_lost(rig)
     panel = rig.bot.command("/settings")
     assert "All are as in config.toml." in panel and len(panel.buttons) == len(SETTINGS) + 3
     assert panel.buttons[0] == [("Gold lots: sized by risk", "~set gold_lots")]
-    assert panel.buttons[2] == [("Most one trade may lose: 5%", "~set max_trade_risk")]
+    assert panel.buttons[2:4] == [[("Size of every trade: x1", "~set size")],
+                                  [("Most one trade may lose: 5%", "~set max_trade_risk")]]
     one = rig.bot.command("/set max_trade_risk")
     assert one.startswith("Most one trade may lose: 5% (500.00 USD now)\nNo single trade may lose more")
     assert one.buttons == [[("2%", "~set max_trade_risk 0.02"), ("* 5%", "~set max_trade_risk 0.05"),
@@ -131,7 +136,7 @@ def test_settings_are_changed_with_buttons_and_a_yes_where_more_can_be_lost(rig)
     done = rig.bot.command("/set max_trade_risk 0.1 yes")
     assert rig.bot.s.get("max_trade_risk") == 0.1 and done.startswith("Most one trade may lose is now: 10%.")
     assert "Not as in config.toml: most one trade may lose. That counts until you take it back, or" in done
-    assert done.buttons[2] == [("Most one trade may lose: 10%", "~set max_trade_risk")]
+    assert done.buttons[3] == [("Most one trade may lose: 10%", "~set max_trade_risk")]
     lower = rig.bot.command("/set max_trade_risk 2%")  # less to lose needs no yes
     assert rig.bot.s.get("max_trade_risk") == 0.02 and lower.startswith("Most one trade may lose is now: 2%.")
     assert rig.bot.command("/set trail_always on").startswith("Trailing stop on every trade is now: on.")
@@ -142,6 +147,67 @@ def test_settings_are_changed_with_buttons_and_a_yes_where_more_can_be_lost(rig)
     assert rig.bot.s.get("max_trade_risk") == 0.02 and rig.bot.command("/set").startswith("Settings. Press one")
     assert "Changed settings: most one trade may lose 2%, trailing stop on every trade on" in rig.bot.status()
     assert "Changed settings" not in rig.bot.status(switches=False)
+
+
+def test_the_size_of_every_trade_is_a_setting(rig):
+    rig.tick()
+    one = rig.bot.command("/set size")
+    assert one.startswith("Size of every trade: x1 (0.5% to 2% of the account on a trade)\nEach style risks a share")
+    assert "config.toml says: x1. To type a value of your own: /set size 2.5" in one
+    assert one.buttons[0] == [("* x1", "~set size 1"), ("x2", "~set size 2"), ("x3", "~set size 3"),
+                              ("x5", "~set size 5")]
+    ask = rig.bot.command("/set size x2")  # more to lose: asked back
+    assert ask.startswith("Size of every trade: from x1 to x2 (1% to 4% of the account on a trade).\nThat can lose "
+                          "more money than now. Change it?") and rig.bot.s.get("size") == 1.0
+    assert ask.buttons == [[("Yes, change it", f"~set size 2 yes {rig.bot._tag()}"), ("No", "~settings")]]
+    assert rig.bot.command("/set size 2 yes").startswith("Size of every trade is now: x2.")
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert [s[3] for s in rig.opened()] == [2.0]  # twice the 2% that this style risks here
+    assert "risk about 400.00 USD (4.0% of the account)" in took(rig)[0]
+    # However big, no trade loses more than one trade may: 5% here.
+    assert "from x2 to x5 (2.5% to 5% of the account on a trade)" in rig.bot.command("/set size 5")
+    rig.bot.command("/set size 5 yes")
+    rig.terminal.open_positions.clear()
+    rig.tick()
+    assert [s[3] for s in rig.opened()] == [2.0, 2.5] and "risk about 500.00 USD (5.0% of the account)" in took(rig)[1]
+    # Less needs no yes, and a half is a size too.
+    assert rig.bot.command("/set size 0.5").startswith("Size of every trade is now: x0.5.")
+    rig.terminal.open_positions.clear()
+    rig.tick()
+    assert [s[3] for s in rig.opened()][-1] == 0.5
+    assert "from x0.5 to x10 (5% of the account on a trade)" in rig.bot.command("/set size 10")
+    assert rig.bot.command("/set size 50").startswith(
+        "Size of every trade was not changed: it must be between x0.1 and x10.")
+    assert rig.bot.command("/set size big").startswith('Size of every trade was not changed: "big" is not a number.')
+    assert rig.bot.s.get("size") == 0.5 and "Changed settings: size of every trade x0.5" in rig.bot.status()
+    for typed in ("3", "x3", "3x", "\u00d73", "X 3"):
+        assert rig.bot.s.read("size", typed) == 3.0
+
+
+def test_the_size_counts_for_a_style_that_has_not_made_money_on_gold_too(rig, tmp_path):
+    teach(rig, tmp_path, nitro=lesson(FLAT), moderate=lesson(GOOD))
+    upwards(rig)
+    rig.bot.s.set("gold_lots", 3.0)
+    rig.bot.s.set("max_trade_risk", 0.2)
+    rig.bot.s.set("max_open_risk", 0.5)
+    rig.plans = {"nitro": Setup(1, 2.0, 4.0)}
+    rig.tick()
+    assert [s[3] for s in rig.opened()] == [1.0]  # what its 2% of the account gives, not the 3 lots
+    rig.bot.s.set("size", 2.0)
+    rig.terminal.open_positions.clear()
+    rig.tick()
+    assert [s[3] for s in rig.opened()] == [1.0, 2.0]
+    rig.bot.s.set("size", 5.0)  # and never more than the size that was chosen for gold
+    rig.terminal.open_positions.clear()
+    rig.tick()
+    assert [s[3] for s in rig.opened()] == [1.0, 2.0, 3.0]
+    # A style that made money there trades the size chosen for gold, whatever this is.
+    rig.terminal.open_positions.clear()
+    rig.bot.s.set("size", 1.0)
+    rig.plans = {"moderate": Setup(1, 2.0, 0)}
+    rig.tick()
+    assert [s[3] for s in rig.opened()][-1] == 3.0
 
 
 def test_aggressive_gold_is_shown_first_and_switched_on_with_a_yes(rig):
@@ -160,9 +226,47 @@ def test_aggressive_gold_is_shown_first_and_switched_on_with_a_yes(rig):
     back = rig.bot.command("/mode config yes")
     assert rig.bot.s.changed() == {} and back.startswith("All settings are as in config.toml again.")
     assert rig.bot.command("/mode config").startswith("Settings.") and rig.bot.command("/mode").startswith("Settings.")
+    rig.bot.s.set("max_trade_risk", 0.02)  # what the bigger size comes to is told with the limit that comes along
+    assert "  Size of every trade: x3 (1.5% to 5% of the account on a trade)\n" in rig.bot.command("/mode aggressive")
     rig.terminal.real = True
     rig.tick(new_candle=False)
     assert "This is a REAL account." in rig.bot.command("/mode aggressive")
+
+
+def test_a_demo_account_that_an_earlier_version_set_up_gets_what_was_added_since(defaults, monkeypatch):
+    earlier = {n: v for n, v in AGGRESSIVE.items() if n not in ("size", "max_trade_risk")}
+
+    def start(settings, shipped=True, **account):
+        """A bot that finds the account as the version before left it, with these settings."""
+        rig = Rig(defaults, monkeypatch, shipped=shipped)
+        for name, value in account.items():
+            setattr(rig.terminal, name, value)
+        rig.bot.store.set(account="7@Broker-Demo", preset="7@Broker-Demo")
+        for name, value in settings.items():
+            rig.bot.s.set(name, value)
+        rig.tick()
+        return rig, [s for s in rig.said if s.startswith("New in the Aggressive gold settings")]
+
+    rig, told = start(earlier)
+    assert rig.bot.s.get("size") == 3.0 and told == [
+        "New in the Aggressive gold settings that this demo account runs with: size of every trade x3 (1.5% to 3% "
+        "of the account on a trade). It does not change the sizes chosen for gold. No real money is at risk here, "
+        "and /settings changes it back."]
+    assert not any("starts with the Aggressive gold settings" in s for s in rig.said)
+    # Once: taken back, it stays taken back, also after the bot is started again.
+    assert rig.bot.command("/set size 1").startswith("Size of every trade is now: x1.")
+    rig.tick()
+    again = Mt5Bot(rig.cfg, rig.bot.store, rig.terminal, rig.telegram)
+    again.tick()
+    assert again.s.get("size") == 1.0 and sum(s.startswith("New in the Aggressive") for s in rig.said) == 1
+    # Not where the owner has chosen otherwise since, or has taken those settings back.
+    for settings in ({**earlier, "gold_lots": 0.2}, {**earlier, "trail_always": 0.0}, {}, {**earlier, "size": 2.0}):
+        rig, told = start(settings)
+        assert rig.bot.s.get("size") == settings.get("size", 1.0) and told == []
+    # Nor on a real account, in a competition, or where config.toml keeps the bot from it.
+    for shipped, account in ((True, {"real": True}), (True, {"contest": True}), (False, {})):
+        rig, told = start(earlier, shipped, **account)
+        assert rig.bot.s.get("size") == 1.0 and told == []
 
 
 def test_who_gets_the_size_for_gold_is_said_as_the_switches_stand(rig, tmp_path):
@@ -558,11 +662,16 @@ def test_a_demo_account_starts_with_aggressive_gold_and_a_real_one_never(default
     assert rig.bot.s.changed() == {n: v for n, v in AGGRESSIVE.items() if n != "max_trade_risk"}
     assert len(told(rig)) == 1 and told(rig)[0].startswith(
         "This is a demo account, so the bot starts with the Aggressive gold settings: gold lots 0.10, gold lots for "
-        "a strong case 0.15, most one trade may lose 5%, most all open trades may lose 15%, stop for the day after "
-        "losing 10%, stop altogether after falling 30%, trailing stop on every trade on. The sizes for gold count "
+        "a strong case 0.15, size of every trade x3, most one trade may lose 5%, most all open trades may lose 15%, "
+        "stop for the day after losing 10%, stop altogether after falling 30%, trailing stop on every trade on. The "
+        "sizes for gold count "
         "in full for the styles that made money on gold in the backtest (/lessons). The others trade what their "
         "share of the account gives, or the broker's smallest size. No real money is at risk here.")
     assert told(rig)[0].buttons == [[("Settings", "settings"), ("What a gold trade would be now", "sizes")]]
+    rig.bot.command("/set size 1")  # set back at once, the size stays as the owner has it
+    rig.tick()
+    assert rig.bot.s.get("size") == 1.0 and not any(s.startswith("New in the Aggressive") for s in rig.said)
+    rig.bot.command("/set size 3 yes")
     rig.tick()
     assert len(told(rig)) == 1
     # Taken back, it stays taken back, also after the bot is started again.
@@ -862,19 +971,29 @@ def test_the_stop_follows_every_trade_when_the_owner_says_so(rig, tmp_path):
     market = Market(rig)
     market.finish(101.0, 100.5)  # not far enough ahead yet
     assert market.position.sl == 98.1
-    market.finish(102.2, 102.0)
-    assert market.position.sl == 100.2 and rig.said[-1] == (
-        f"NITRO moved the stop-loss of {GOLD} from 98.1 to 100.2. That is its entry price or better: this trade can "
-        "lose no more than its costs.")
+    market.finish(102.2, 102.0)  # 2.1 ahead, more than its first stop distance: a quarter of that is kept
+    assert market.position.sl == 100.62 and rig.said[-1] == (
+        f"NITRO moved the stop-loss of {GOLD} from 98.1 to 100.62, which keeps +52.00 USD of its profit. That is "
+        "its entry price or better: this trade can lose no more than its costs.")
     market.finish(104.2, 104.0)
-    assert market.position.sl == 102.2 and rig.said[-1] == f"NITRO moved the stop-loss of {GOLD} from 100.2 to 102.2"
-    assert "trailing stops on every trade but swing's: on" in rig.bot.status()
+    assert market.position.sl == 101.12 and rig.said[-1] == (
+        f"NITRO moved the stop-loss of {GOLD} from 100.62 to 101.12, which keeps +102.00 USD of its profit")
+    assert "Arguing about each trade: on, trailing stops on every trade but swing's: on" in rig.bot.status()
     rig.bot.command("/off trail")  # the switch still ends it
     market.finish(108.0, 107.0)
-    assert market.position.sl == 102.2
+    assert market.position.sl == 101.12
+    # Switched on again, what the owner wishes for every trade goes on by what the price does from then on.
+    rig.bot.command("/on trail")
+    rig.terminal.price[GOLD] = (107.3, 107.4)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 101.9  # a quarter of the 7.2 it is ahead now, not of the 7.9 it was
+    market.finish(109.7, 107.3)  # the candle that was running then had begun before
+    assert market.position.sl == 101.9
+    market.finish(109.7, 107.3)
+    assert market.position.sl == 102.5
 
 
-@pytest.mark.parametrize("side, ahead", [(1, (102.1, 102.2)), (-1, (97.9, 98.0))])
+@pytest.mark.parametrize("side, ahead", [(1, (101.7, 101.8)), (-1, (98.2, 98.3))])
 def test_a_trade_whose_stop_loss_was_taken_away_gets_one_at_its_entry_price(rig, tmp_path, side, ahead):
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BAD))
     rig.bot.s.set("trail_always", 1.0)
@@ -897,46 +1016,56 @@ def test_a_short_without_a_stop_loss_is_followed_by_the_candles_too(rig, tmp_pat
     market = Market(rig, side=-1)
     rig.tick(new_candle=False)  # the bot has seen the trade with its stop-loss
     rig.terminal.open_positions[0] = dataclasses.replace(market.position, sl=0.0)
-    market.finish(100.5, 99.5, low=99.0)  # not one stop distance ahead yet
+    market.finish(100.5, 99.5, low=99.0)  # not three quarters of the stop distance ahead yet
     assert market.position.sl == 0.0
     market.finish(99.5, 96.0, low=95.0)
-    assert market.position.sl == 97.0 and rig.said[-1].startswith(f"NITRO moved the stop-loss of {GOLD} to 97. That is")
+    assert market.position.sl == 98.75 and rig.said[-1].startswith(
+        f"NITRO moved the stop-loss of {GOLD} to 98.75, which keeps +125.00 USD of its profit. That is")
 
 
 def test_the_stop_goes_to_the_entry_price_without_waiting_for_the_candle(rig, tmp_path):
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BAD))
     rig.bot.s.set("trail_always", 1.0)
     market = Market(rig)
-    assert "Once the price reaches 102.1, the stop-loss moves to the entry price, and follows the price from there." in took(rig)[0]
-    rig.terminal.price[GOLD] = (102.0, 102.1)  # not quite one stop distance ahead
+    assert ("\nThe stop-loss follows by itself: once the price reaches 101.6 it moves to the entry price, and from "
+            "102.1 on it keeps 25% of the best profit so far. In the backtest here a stop that stays did better: "
+            "+40.0R against -40.0R. /settings") in took(rig)[0]
+    rig.terminal.price[GOLD] = (101.5, 101.6)  # not quite three quarters of the stop distance ahead
     rig.tick(new_candle=False)
     assert market.position.sl == 98.1
-    rig.terminal.price[GOLD] = (102.1, 102.2)
+    rig.terminal.price[GOLD] = (101.7, 101.8)
     rig.tick(new_candle=False)
     assert market.position.sl == 100.1 and rig.said[-1] == (
         f"NITRO moved the stop-loss of {GOLD} from 98.1 to 100.1. That is its entry price or better: this trade can "
         "lose no more than its costs.")
-    sent = len(rig.terminal.sent)
-    rig.terminal.price[GOLD] = (105.0, 105.1)  # further ahead: that waits for the candle
+    rig.terminal.price[GOLD] = (105.0, 105.1)  # further ahead: a quarter of the 4.9 is kept, at once
     rig.tick(new_candle=False)
-    assert len(rig.terminal.sent) == sent and market.position.sl == 100.1
-    market.finish(105.5, 105.0)
-    assert market.position.sl == 103.5 and f"NITRO moved the stop-loss of {GOLD} from 100.1 to 103.5" in rig.said
+    assert market.position.sl == 101.32 and rig.said[-1] == (
+        f"NITRO moved the stop-loss of {GOLD} from 100.1 to 101.32, which keeps +122.00 USD of its profit")
+    sent = len(rig.terminal.sent)
+    market.finish(105.5, 105.0)  # a little more: it moves on in steps of a tenth of the first stop distance
+    assert len(rig.terminal.sent) == sent and market.position.sl == 101.32
+    market.finish(106.0, 105.9)
+    assert market.position.sl == 101.57 and rig.said[-1].startswith(
+        f"NITRO moved the stop-loss of {GOLD} from 101.32 to 101.57, which keeps +147.00 USD")
+    rig.terminal.price[GOLD] = (108.1, 108.2)  # beyond every candle that has finished
+    rig.tick(new_candle=False)
+    assert market.position.sl == 102.1
     # Where a candle has finished that far ahead, the stop goes where it belongs in one step.
     rig.terminal.open_positions.clear()
     rig.terminal.price[GOLD] = (100.0, 100.1)
     market = Market(rig)
     said = len(rig.said)
     market.finish(103.5, 103.0)
-    assert market.position.sl == 101.5 and [s for s in rig.said[said:] if "moved the stop-loss" in s] == [
-        f"NITRO moved the stop-loss of {GOLD} from 98.1 to 101.5. That is its entry price or better: this trade can "
-        "lose no more than its costs."]
+    assert market.position.sl == 100.95 and [s for s in rig.said[said:] if "moved the stop-loss" in s] == [
+        f"NITRO moved the stop-loss of {GOLD} from 98.1 to 100.95, which keeps +85.00 USD of its profit. That is its "
+        "entry price or better: this trade can lose no more than its costs."]
     # Stopped at the entry price, the report says so.
     rig.terminal.open_positions.clear()
     rig.terminal.price[GOLD] = (100.0, 100.1)
     market = Market(rig)
     ticket = market.position.ticket
-    rig.terminal.price[GOLD] = (102.3, 102.4)
+    rig.terminal.price[GOLD] = (101.8, 101.9)
     rig.tick(new_candle=False)
     rig.terminal.outcomes[ticket] = (-0.3, "stop-loss")
     rig.terminal.open_positions.clear()
@@ -944,14 +1073,42 @@ def test_the_stop_goes_to_the_entry_price_without_waiting_for_the_candle(rig, tm
     assert any(f"CLOSED nitro {GOLD} long: -0.30 USD (stop-loss at its entry price)" in s for s in rig.said)
 
 
+def test_the_tighter_stop_keeps_a_share_of_the_profit_sooner(rig, tmp_path):
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BAD))
+    rig.bot.s.set("trail_always", 1.0)
+    rig.bot.s.set("size", 2.0)
+    assert rig.bot.command("/set trail_tight on").startswith("Tighter trailing stop is now: on.")
+    market = Market(rig)
+    # What the backtest found about the usual rule is not said about this one, which it did not try.
+    assert "BUY 2 " in took(rig)[0] and "did better" not in took(rig)[0] and (
+        "\nThe stop-loss follows by itself: from 100.9 on it keeps 25% of the best profit so far.\n") in took(rig)[0]
+    assert "Arguing about each trade: on, tighter trailing stops on every trade but swing's: on" in rig.bot.status()
+    rig.terminal.price[GOLD] = (100.8, 100.9)  # 0.7 ahead: not four tenths of the stop distance yet
+    rig.tick(new_candle=False)
+    assert market.position.sl == 98.1
+    rig.terminal.price[GOLD] = (101.1, 101.2)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 100.35 and rig.said[-1] == (
+        f"NITRO moved the stop-loss of {GOLD} from 98.1 to 100.35, which keeps +50.00 USD of its profit. That is "
+        "its entry price or better: this trade can lose no more than its costs.")
+    rig.bot.command("/set trail_tight off")  # the stop stays where it is, and goes on as usual from there
+    rig.terminal.price[GOLD] = (101.7, 101.8)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 100.35
+    rig.terminal.price[GOLD] = (102.5, 102.6)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 100.7
+
+
 def test_a_trade_sold_short_goes_to_its_entry_price_too_and_the_switch_stops_it(rig, tmp_path):
     rig.bot.s.set("trail_always", 1.0)
     market = Market(rig, side=-1)  # sold at 100, stop 102
-    assert "Once the price reaches 98, the stop-loss moves to the entry price" in took(rig)[0]
-    rig.terminal.price[GOLD] = (97.8, 98.1)  # it is bought back at the higher of the two prices
+    assert took(rig)[0].endswith("\nThe stop-loss follows by itself: once the price reaches 98.5 it moves to the "
+                                 "entry price, and from 98 on it keeps 25% of the best profit so far.")
+    rig.terminal.price[GOLD] = (98.3, 98.6)  # it is bought back at the higher of the two prices
     rig.tick(new_candle=False)
     assert market.position.sl == 102.0
-    rig.terminal.price[GOLD] = (97.7, 98.0)
+    rig.terminal.price[GOLD] = (98.1, 98.4)
     rig.terminal.move_stop = lambda pos, sl: Answer(10016, "Invalid stops")  # refused: tried again next round
     rig.tick(new_candle=False)
     assert market.position.sl == 102.0
@@ -963,7 +1120,7 @@ def test_a_trade_sold_short_goes_to_its_entry_price_too_and_the_switch_stops_it(
     rig.bot.command("/off trail")
     rig.bot.store.clear("seen:")  # the same candle may give its signal again
     market = Market(rig, side=-1)
-    assert len(took(rig)) == 2 and "Once the price reaches" not in took(rig)[-1]
+    assert len(took(rig)) == 2 and "follows by itself" not in took(rig)[-1]
     rig.terminal.price[GOLD] = (95.0, 95.1)
     rig.tick(new_candle=False)
     market.finish(100.5, 95.0, low=94.0)
@@ -973,47 +1130,110 @@ def test_a_trade_sold_short_goes_to_its_entry_price_too_and_the_switch_stops_it(
 def test_only_the_owners_wish_moves_a_stop_between_candles(rig, tmp_path):
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))  # the backtest favours it, the owner has set nothing
     market = Market(rig)
-    assert ("Once the price reaches 102.1, the stop-loss moves to the entry price when that candle finishes, and "
-            "follows the price from there.") in took(rig)[0]
+    assert ("\nThe stop-loss follows by itself: once the price reaches 101.6 it moves to the entry price, and from "
+            "102.1 on it keeps 25% of the best profit so far, each time a candle finishes.\n") in took(rig)[0]
     rig.terminal.price[GOLD] = (103.0, 103.1)
     rig.tick(new_candle=False)
     assert market.position.sl == 98.1  # the backtest only knows finished candles
     market.finish(103.5, 103.0)
-    assert market.position.sl == 101.5
+    assert market.position.sl == 100.95
+    market.finish(103.6, 103.5)  # and by them it moves for the smallest step, as in the backtest
+    assert market.position.sl == 100.97
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BAD))
     rig.terminal.open_positions.clear()
     rig.terminal.price[GOLD] = (100.0, 100.1)
     Market(rig)
-    assert "Once the price reaches" not in took(rig)[-1]
+    assert "follows by itself" not in took(rig)[-1]
+    # Where both the backtest and the owner are for it, nothing is said against it.
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
+    rig.bot.s.set("trail_always", 1.0)
+    rig.terminal.open_positions.clear()
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.bot.store.clear("seen:")  # the same candle may give its signal again
+    Market(rig)
+    assert len(took(rig)) == 3 and "did better" not in took(rig)[-1]
+    assert "on it keeps 25% of the best profit so far.\n" in took(rig)[-1]
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=GOOD))  # nor where it made no difference
+    rig.terminal.open_positions.clear()
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.bot.store.clear("seen:")
+    Market(rig)
+    assert len(took(rig)) == 4 and "did better" not in took(rig)[-1]
+
+
+def test_a_trade_that_ends_at_about_nothing_is_neither_a_loss_nor_a_win(rig, tmp_path):
+    lost = "losses:nitro:" + GOLD
+    rig.bot.s.set("size", 2.0)
+
+    def trade(result, noted=True):
+        """One more trade of two lots, which risks 400.00, ends with this result."""
+        rig.terminal.open_positions.clear()
+        rig.terminal.price[GOLD] = (100.0, 100.1)
+        rig.bot.store.clear("seen:")
+        ticket = Market(rig).position.ticket
+        if not noted:
+            rig.bot.store.set(notes="{}")
+        rig.terminal.outcomes[ticket] = (result, "stop-loss")
+        rig.terminal.open_positions.clear()
+        rig.tick(new_candle=False)
+
+    for _ in range(4):  # stopped at the entry price, each lost its costs
+        trade(-0.6)
+    assert rig.bot.store.number(lost) == 0 and not any("rests there" in s for s in rig.said)
+    trade(-400.0)
+    trade(-400.0)
+    trade(-39.0)  # less than a tenth of what it risked
+    trade(39.0)  # nor is a gain as small as that a win: the two losses before it still count
+    assert rig.bot.store.number(lost) == 2
+    trade(-41.0)
+    assert any(s.startswith(f"NITRO lost 3 times in a row on {GOLD} and rests there for 24 hours") for s in rig.said)
+    rig.bot.command("/on nitro")
+    trade(-400.0)
+    trade(41.0)
+    assert rig.bot.store.number(lost) == 0
+    trade(-400.0)
+    trade(-0.6, noted=False)  # where the bot does not know what a trade risked, any loss is one
+    assert rig.bot.store.number(lost) == 2
 
 
 def test_a_stop_nearer_than_the_broker_allows_waits(rig, tmp_path):
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
     market = Market(rig)
-    market.finish(105.5, 103.55)  # the stop belongs at 103.5, five points under the price: the broker wants eleven
+    market.finish(105.5, 101.5)  # the stop belongs at 101.45, five points under the price: the broker wants eleven
     assert market.position.sl == 98.1 and not any("moved the stop-loss" in s for s in rig.said)
-    rig.terminal.price[GOLD] = (103.7, 103.8)
+    rig.terminal.price[GOLD] = (101.7, 101.8)
     rig.tick(new_candle=False)
-    assert market.position.sl == 103.5
+    assert market.position.sl == 101.45
+
+
+def test_a_stop_just_short_of_the_entry_price_goes_there_without_waiting_for_a_step(rig, tmp_path):
+    rig.bot.s.set("trail_always", 1.0)
+    market = Market(rig)
+    rig.tick(new_candle=False)
+    rig.terminal.open_positions[0] = dataclasses.replace(market.position, sl=100.0)  # moved by hand, in MetaTrader
+    rig.terminal.price[GOLD] = (101.7, 101.8)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 100.1  # by less than a step, which only counts from the entry price on
 
 
 def test_a_stop_is_not_sent_again_for_a_difference_no_broker_can_see(rig, tmp_path):
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
     market = Market(rig)
     market.finish(105.5, 104.5)
-    assert market.position.sl == 103.5
-    rig.terminal.open_positions[0] = dataclasses.replace(market.position, sl=103.5 + 1e-9)  # as a broker may report it
+    assert market.position.sl == 101.45
     sent = len(rig.terminal.sent)
-    rig.tick(new_candle=False)
-    assert len(rig.terminal.sent) == sent
+    for reported in (101.45 + 1e-9, 101.45 - 1e-9):  # as a broker may report it
+        rig.terminal.open_positions[0] = dataclasses.replace(market.position, sl=reported)
+        rig.tick(new_candle=False)
+        assert len(rig.terminal.sent) == sent
 
 
-@pytest.mark.parametrize("trail, stop", [(BAD, 98.1), (BETTER, 100.2)])  # unless the backtest favours a trailing stop
+@pytest.mark.parametrize("trail, stop", [(BAD, 98.1), (BETTER, 100.62)])  # unless the backtest favours a trailing stop
 def test_the_long_view_keeps_its_stop_where_it_is(rig, tmp_path, trail, stop):
     teach(rig, tmp_path, swing=lesson(GOOD, trail=trail))
     rig.bot.s.set("trail_always", 1.0)
     market = Market(rig, style="swing")
-    assert ("Once the price reaches" in took(rig)[-1]) == (trail is BETTER)
+    assert ("keeps 25% of the best profit so far, each time a candle finishes." in took(rig)[-1]) == (trail is BETTER)
     rig.terminal.price[GOLD] = (103.0, 103.1)
     rig.tick(new_candle=False)
     assert market.position.sl == 98.1  # and never between candles
@@ -1021,13 +1241,118 @@ def test_the_long_view_keeps_its_stop_where_it_is(rig, tmp_path, trail, stop):
     assert market.position.magic == MAGIC + 5 and market.position.sl == stop
 
 
-def test_a_trade_that_was_open_before_is_not_followed_all_of_a_sudden(rig, tmp_path):
+def kept_about(rig, market):
+    return json.loads(rig.bot.store.get("notes"))[str(market.position.ticket)]
+
+
+def test_a_trade_that_was_open_before_is_followed_by_what_the_price_does_from_then_on(rig, tmp_path):
     teach(rig, tmp_path, nitro=lesson(GOOD, trail=BAD))
     market = Market(rig)
     market.finish(101.0, 100.5)
+    market.finish(110.0, 101.0)
+    assert "rule" not in kept_about(rig, market)
     rig.bot.s.set("trail_always", 1.0)
-    market.finish(110.0, 104.0)  # it would be closed at once, had the stop followed all along
+    rig.tick(new_candle=False)  # it would be closed at once, had the stop followed all along
     assert market.position.sl == 98.1 and len(rig.terminal.open_positions) == 1
+    assert (kept_about(rig, market)["rule"], kept_about(rig, market)["from"]) == ("fast", market.now - market.step)
+    rig.terminal.price[GOLD] = (101.8, 101.9)  # ahead by three quarters of its first stop distance, seen now
+    rig.tick(new_candle=False)
+    assert market.position.sl == 100.1
+    market.finish(110.0, 102.5)  # the candle that was running then: where it had been before does not count
+    assert market.position.sl == 100.7  # a quarter of the 2.4 it is ahead now
+    market.finish(103.5, 102.5)  # one that began since counts as a whole
+    assert market.position.sl == 100.95
+    rig.bot.s.set("trail_always", 0.0)  # and without the wish the stop stays where it is
+    market.finish(108.0, 107.0)
+    assert market.position.sl == 100.95 and kept_about(rig, market)["rule"] == ""
+    rig.bot.s.set("trail_always", 1.0)  # until it comes back: from then on once more
+    market.finish(109.0, 104.5)
+    assert market.position.sl == 101.2 and kept_about(rig, market)["from"] == market.now - market.step
+
+
+def test_a_trade_from_before_an_update_is_followed_from_then_on_too(rig, tmp_path):
+    rig.bot.s.set("trail_always", 1.0)
+    market = Market(rig)
+    ticket = str(market.position.ticket)
+    # As the version before kept it, which followed it by another rule.
+    rig.bot.store.set(notes=json.dumps({ticket: {"bar": market.now, "before": 100.0, "first": 2.0, "trail": False,
+                                                 "live": True}}))
+    market.candles += [[market.now, 100, 110.0, 99, 101.0]]
+    market.now += market.step
+    rig.terminal.price[GOLD] = (101.0, 101.1)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 98.1 and len(rig.terminal.open_positions) == 1
+    assert (kept_about(rig, market)["rule"], kept_about(rig, market)["from"]) == ("fast", market.now - market.step)
+    rig.terminal.price[GOLD] = (103.3, 103.4)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 100.9
+    # So is one that the backtest's rule followed there, candle by candle.
+    rig.bot.s.set("trail_always", 0.0)
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
+    rig.terminal.open_positions.clear()
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.bot.store.clear("seen:")
+    market = Market(rig)
+    ticket = str(market.position.ticket)
+    rig.bot.store.set(notes=json.dumps({ticket: {"bar": market.now, "before": 100.0, "first": 2.0, "trail": True}}))
+    market.candles += [[market.now, 100, 110.0, 99, 101.0]]
+    market.now += market.step
+    rig.terminal.price[GOLD] = (101.0, 101.1)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 98.1 and len(rig.terminal.open_positions) == 1
+    market.finish(111.0, 103.0)  # the candle that was running at the update
+    assert market.position.sl == 98.1
+    market.finish(103.5, 103.0)
+    assert market.position.sl == 100.95
+    # One whose stop was moved past its entry price by hand has no first distance to go by, and is left alone.
+    rig.bot.s.set("trail_always", 1.0)
+    rig.bot.store.set(notes="{}")
+    rig.terminal.price[GOLD] = (109.0, 109.1)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 100.95 and kept_about(rig, market)["first"] < 0 and "rule" not in kept_about(rig, market)
+
+
+def test_a_trade_whose_order_was_not_seen_through_is_followed_from_then_on(rig, tmp_path):
+    rig.bot.s.set("trail_always", 1.0)
+    market = Market(rig)
+    rig.bot.store.set(notes="{}")  # as if the order had got no clear answer
+    rig.terminal.price[GOLD] = (101.8, 101.9)
+    rig.tick(new_candle=False)
+    assert market.position.sl == 100.1 and kept_about(rig, market)["from"] == market.position.time - market.step
+    market.finish(105.0, 101.8)  # the candle that it began in, which was running then
+    assert market.position.sl == 100.1
+    market.finish(103.5, 101.8)
+    assert market.position.sl == 100.95
+
+
+def test_no_trade_is_closed_for_switching_the_tighter_stop_on(rig, tmp_path):
+    rig.bot.s.set("trail_always", 1.0)
+    market = Market(rig)
+    market.finish(101.5, 100.3)  # 1.4 ahead and back: the tighter stop would stand at 100.45 by now
+    assert market.position.sl == 98.1
+    rig.bot.command("/set trail_tight on")
+    rig.tick(new_candle=False)
+    assert market.position.sl == 98.1 and len(rig.terminal.open_positions) == 1
+    assert (kept_about(rig, market)["rule"], kept_about(rig, market)["from"]) == ("tight", market.now - market.step)
+    rig.terminal.price[GOLD] = (101.3, 101.4)  # 1.2 ahead now
+    rig.tick(new_candle=False)
+    assert market.position.sl == 100.4
+    # Nor where the stop follows candle by candle, as the backtest favours it.
+    rig.bot.command("/set trail_tight off")
+    rig.bot.s.set("trail_always", 0.0)
+    teach(rig, tmp_path, nitro=lesson(GOOD, trail=BETTER))
+    rig.terminal.open_positions.clear()
+    rig.terminal.price[GOLD] = (100.0, 100.1)
+    rig.bot.store.clear("seen:")
+    market = Market(rig)
+    market.finish(101.5, 100.3)
+    assert market.position.sl == 98.1 and (kept_about(rig, market)["rule"], kept_about(rig, market)["from"]) == ("fast", 0)
+    rig.bot.command("/set trail_tight on")
+    market.finish(101.5, 100.3)
+    market.finish(101.5, 100.3)  # the candle that was running then
+    assert market.position.sl == 98.1 and len(rig.terminal.open_positions) == 1
+    market.finish(101.3, 101.2)
+    assert market.position.sl == 100.4
 
 
 def test_the_owner_moves_a_stop_to_the_entry_price(rig):
@@ -1094,7 +1419,10 @@ def test_a_stop_moved_by_hand_does_not_spoil_the_trailing_stop(rig, tmp_path):
     rig.plans = {}
     rig.tick(new_candle=False)
     note = json.loads(rig.bot.store.get("notes"))[str(pos.ticket)]
-    assert note["trail"] is True and note["first"] == pytest.approx(2.0)  # by the first distance, not by none
+    assert (note["trail"], note["rule"], note["from"]) == (False, "fast", 0) and note["first"] == pytest.approx(2.0)
+    rig.terminal.price[GOLD] = (102.3, 102.4)  # followed by the first distance, not by none
+    rig.tick(new_candle=False)
+    assert rig.terminal.open_positions[0].sl == 100.65
 
 
 # Why -------------------------------------------------------------------------------
